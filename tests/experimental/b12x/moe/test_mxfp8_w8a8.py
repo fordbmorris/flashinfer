@@ -1034,3 +1034,83 @@ def test_w8a8_prepared_capacity_reuses_launches_for_live_counts():
             metrics = compare_to_reference(actual.float(), reference)
             assert metrics.cos >= _MIN_COS, metrics
             assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+
+
+def test_w8a8_situ_matches_reference_and_captures_cuda_graph():
+    """w8a8_mx supports SiTU activation on split-half intermediate widths."""
+    require_b12x()
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.reference import (
+        compare_to_reference,
+        moe_reference_w8a8_mx,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda")
+    experts, hidden, intermediate, tokens, topk = 8, 512, 576, 16, 4
+    gen = torch.Generator(device=device).manual_seed(2026)
+    w13 = (torch.randn(experts, 2 * intermediate, hidden, device=device, generator=gen) * 0.25).to(torch.float8_e4m3fn)
+    w2 = (torch.randn(experts, hidden, intermediate, device=device, generator=gen) * 0.25).to(torch.float8_e4m3fn)
+    w13_scale = torch.randint(123, 128, (experts, 2 * intermediate, hidden // 32), dtype=torch.uint8, device=device)
+    w2_scale = torch.randint(123, 128, (experts, hidden, intermediate // 32), dtype=torch.uint8, device=device)
+    ones = torch.ones(experts, dtype=torch.float32, device=device)
+    plan_w = moe.plan_weights(
+        source=moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
+        activation=moe.ActivationSpec(mode="a8", nonlinearity="situ", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=experts, hidden_size=hidden, intermediate_size=intermediate),
+    )
+    assert plan_w._impl.quant_modes == frozenset({"w8a8_mx"})
+    prepared = moe.prepare_weights(
+        plan=plan_w,
+        weights=moe.PackedWeights(
+            w13=w13, w2=w2, w13_block_scales=w13_scale, w2_block_scales=w2_scale,
+            w13_global_scales=ones, w2_global_scales=ones,
+        ),
+    )
+    exec_plan = moe.plan_execution(
+        experts=prepared,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
+        routing=moe.RoutingSpec(deterministic_output=True),
+    )
+    x = (torch.randn(tokens, hidden, device=device, generator=gen) * 0.25).to(torch.bfloat16)
+    ids, weights = _routes(experts, tokens, topk, device)
+    output = torch.empty_like(x)
+
+    def primer(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch.scratch_specs()
+        )
+        binding = state.bind(
+            a=x, experts=prepared, topk_ids=ids, topk_weights=weights,
+            output=output, scratch=scratch,
+        )
+        return PreparedCall(run=lambda: state.run(binding), owners=(scratch, binding))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        session.prepare((exec_plan.request(name="w8a8-situ", prepare_call=primer),))
+        session.freeze()
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in exec_plan.scratch_specs()
+        )
+        binding = moe.bind(
+            exec_plan, a=x, experts=prepared, topk_ids=ids, topk_weights=weights,
+            output=output, scratch=scratch,
+        )
+        eager = moe.run(binding=binding).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            moe.run(binding=binding)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(output, eager, rtol=0, atol=0)
+        reference = moe_reference_w8a8_mx(
+            x.float(), w13, w13_scale, ones, w2, w2_scale, ones,
+            ids, weights, experts, hidden, intermediate,
+            a1_gscale=ones, a2_gscale=ones, activation="situ",
+        )
+        metrics = compare_to_reference(output.float(), reference)
+        assert metrics.cos >= _MIN_COS, metrics
+        assert torch.isfinite(output).all() and torch.count_nonzero(output)
