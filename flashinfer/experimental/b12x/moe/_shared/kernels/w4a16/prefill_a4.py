@@ -564,6 +564,8 @@ class A4PackedPrefillGemm:
         n_tile: Int32,
         csf_row: Int32,
         csf_base: Uint32,
+        csf_bounds,
+        csf_value_offset: Int64,
     ):
         """Stage one K64 slice of live activations, packed weights, and scales."""
         for src, dst, live in a_desc:
@@ -596,8 +598,25 @@ class A4PackedPrefillGemm:
                     cute.AddressSpace.smem,
                     assumed_align=16,
                 )
+                first, end = Uint32(0), Uint32(0)
+                for chunk in cutlass.range_constexpr(cute.size(csf_bounds, mode=[0])):
+                    sf = cute.arch.shuffle_sync(
+                        csf_bounds[chunk, 0], k_tile & Int32(31)
+                    )
+                    se = cute.arch.shuffle_sync(
+                        csf_bounds[chunk, 1], k_tile & Int32(31)
+                    )
+                    if (k_tile >> Int32(5)) == Int32(chunk):
+                        first, end = sf, se
                 self.csf_reader.stage_compressed(
-                    scales_u8.iterator, expert, group, target, lane, base_word=csf_base
+                    scales_u8.iterator,
+                    expert,
+                    group,
+                    target,
+                    lane,
+                    bounds=(first, end),
+                    value_offset=csf_value_offset,
+                    base_word=csf_base,
                 )
         elif tid < Int32((TILE_K // 16) * 4 * 4):
             self._copy_chunk(
@@ -708,7 +727,14 @@ class A4PackedPrefillGemm:
             b_desc.append((src, dst, b_chunk))
         s_src, s_dst = Int64(0), Int32(0)
         csf_row, csf_base = Int32(0), Uint32(0)
+        csf_bounds = None
+        csf_value_offset = Int64(0)
         if cutlass.const_expr(self.csf_inline_scales):
+            csf_groups = self.csf_reader.plane.storage.column_groups
+            csf_bounds = cute.make_rmem_tensor(
+                cute.make_layout(((csf_groups + 31) // 32, 2)), Uint32
+            )
+            csf_bounds.fill(Uint32(0))
             if tid < Int32(self.csf_slots * 32):
                 csf_warp = tid // Int32(32)
                 if cutlass.const_expr(self.fc1_half_slab):
@@ -727,6 +753,17 @@ class A4PackedPrefillGemm:
                 csf_base = self.csf_reader.prefetch_row_bases(
                     scales_u8.iterator, expert, csf_row, lane
                 )
+                csf_value_offset = self.csf_reader.plane.group_value_offset(
+                    scales_u8.iterator
+                )
+                max_rg = Int32((self.csf_reader.plane.storage.rows + 127) // 128)
+                if csf_row < max_rg:
+                    prefetched = self.csf_reader.prefetch_column_bounds(
+                        scales_u8.iterator, expert, csf_row
+                    )
+                    for chunk in cutlass.range_constexpr((csf_groups + 31) // 32):
+                        csf_bounds[chunk, 0] = prefetched[chunk, 0]
+                        csf_bounds[chunk, 1] = prefetched[chunk, 1]
         else:
             s_k16 = (tid >> Int32(4)) & Int32(3)
             s_chunk = (tid >> Int32(2)) & Int32(3)
@@ -801,6 +838,8 @@ class A4PackedPrefillGemm:
                     n_tile,
                     csf_row,
                     csf_base,
+                    csf_bounds,
+                    csf_value_offset,
                 )
             cute.arch.cp_async_commit_group()
         rd_base = smem_base
@@ -826,6 +865,8 @@ class A4PackedPrefillGemm:
                     n_tile,
                     csf_row,
                     csf_base,
+                    csf_bounds,
+                    csf_value_offset,
                 )
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(self.csf_inline_scales):
@@ -1175,8 +1216,22 @@ class A4PackedPrefillGemm:
         tiles = blocks * Int32(self.n_tiles)
         tile = Int32(bidx)
         while tile < tiles:
-            block = tile // Int32(self.n_tiles)
-            n_tile = tile - block * Int32(self.n_tiles)
+            if cutlass.const_expr(self.fused_topk_sum):
+                # 2D-swizzle fused FC2 scatter-add in 2-N-tile (512-col) stripes:
+                # keeps the active atomic output slice L2-resident (~8 MiB at M=8192)
+                # while halving intermediate_cache2 DRAM traffic vs 1-stripe sweeps.
+                group_tiles = blocks * Int32(2)
+                n_group = tile // group_tiles
+                rem = tile - n_group * group_tiles
+                n_base = n_group * Int32(2)
+                cur_n = Int32(2)
+                if Int32(self.n_tiles) - n_base < cur_n:
+                    cur_n = Int32(self.n_tiles) - n_base
+                block = rem // cur_n
+                n_tile = n_base + (rem - block * cur_n)
+            else:
+                block = tile // Int32(self.n_tiles)
+                n_tile = tile - block * Int32(self.n_tiles)
             expert = block_expert_ids[block].to(Int32)
             if expert >= Int32(0):
                 # Gather rows (token for FC1, route for FC2); live routes form a
@@ -1473,7 +1528,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, phase_key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, phase_key
                 ),
             )
         )
