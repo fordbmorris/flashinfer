@@ -156,6 +156,50 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
     assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
 
 
+@pytest.mark.parametrize("expected_m", [4096, 8192])
+@pytest.mark.parametrize("n,k", [(3792, 4608), (3280, 4608), (4096, 4608)])
+def test_low_sm_mxfp8_large_prefill_bk64_avoids_cliff(expected_m, n, k):
+    from b12x._lib.dense_gemm.policy import (
+        _select_default_dense_gemm_plan,
+        _select_mxfp8_tile_k,
+        _use_low_sm_mxfp8_large_prefill_bk64,
+        _validate_mxfp8_bk64_plan,
+    )
+    from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+
+    assert _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, GB10.sm_count)
+    plan = _select_default_dense_gemm_plan(
+        expected_m, n, k, GB10.sm_count, is_mxfp8=True, expected_m=expected_m
+    )
+    tile_k = _select_mxfp8_tile_k(expected_m, n, k, expected_m, GB10.sm_count)
+    assert plan.mma_tiler_mn == (128, 128)
+    assert tile_k == 64
+    _validate_mxfp8_bk64_plan(tile_k, plan.mma_tiler_mn, plan.swap_ab)
+    query = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.blockscaled.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=expected_m,
+        in_features=k,
+        out_features=n,
+        expected_m=expected_m,
+        sm_count=GB10.sm_count,
+        autotune_effort="off",
+    )
+    default = DENSE_TUNING.default_config(query, GB10)
+    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
+    assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, GB10))
+    # Short-K (4608, 1536) and narrow-N (264, 4608) stay outside the BK64 rule.
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, 4608, 1536, GB10.sm_count
+    )
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, 264, 4608, GB10.sm_count
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. wo_projection persistent split-K flags & zero-memset execution
 # ---------------------------------------------------------------------------

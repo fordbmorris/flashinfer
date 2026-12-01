@@ -272,6 +272,27 @@ def _use_high_sm_mxfp8_bk64_prefill(
     )
 
 
+def _use_low_sm_mxfp8_large_prefill_bk64(
+    expected_m: Optional[int],
+    n: int,
+    k: Optional[int],
+    sm_count: int,
+) -> bool:
+    """On low-SM Blackwell parts (e.g. GB10 SM121, 48 SMs), large prefill
+    (expected_m >= 4096) with wide output (n >= 3072) and medium-deep K
+    (2048 <= k <= 6144) avoids the (64, 128) BK128 M=8192 throughput cliff
+    (2.25x faster on Inkling 2 attention QKV) by using (128, 128) BK64.
+    """
+    return (
+        expected_m is not None
+        and expected_m >= 4096
+        and k is not None
+        and 2048 <= k <= 6144
+        and n >= 3072
+        and _use_low_sm_dense_tactics(sm_count)
+    )
+
+
 def _select_mxfp8_tile_k(
     m: int,
     n: int,
@@ -283,6 +304,8 @@ def _select_mxfp8_tile_k(
         return 64
     plan_m = expected_m if expected_m is not None else m
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+        return 64
+    if _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count):
         return 64
     if (
         expected_m is not None
@@ -421,6 +444,12 @@ def _select_default_dense_gemm_plan(
         # Select the jointly tuned 32-row tile only once that grid spans a full
         # SM wave; smaller grids retain the direct 16-row plan.
         tile = (32, 64)
+    elif (
+        is_mxfp8
+        and not block_fp8
+        and _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count)
+    ):
+        tile = (128, 128)
     elif (
         is_mxfp8
         and not block_fp8
