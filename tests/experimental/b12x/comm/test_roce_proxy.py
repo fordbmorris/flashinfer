@@ -137,3 +137,71 @@ def test_layout_places_variable_length_area_after_two_shot():
     for bad in (1000, (1 << 32) + 4096):
         with pytest.raises(ValueError):
             Layout(4, 2 << 20, 0, bad)
+
+
+def test_ring_blob_handshake_rejects_window_and_size_mismatch():
+    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 14."""
+    import ctypes
+    import mmap
+    import struct
+    from pathlib import Path
+
+    from b12x.comm.roce._proxy import ABI_VERSION, BLOB_STRUCT_ERR, Layout, Proxy, load
+
+    try:
+        lib = load()
+    except RuntimeError as exc:  # no C compiler or libibverbs headers
+        pytest.skip(str(exc))
+
+    assert lib.roce_abi_version() == ABI_VERSION == 14
+    blob_bytes = int(lib.roce_blob_bytes())
+    assert blob_bytes == 1176
+
+    ib_root = Path("/sys/class/infiniband")
+    active_hca = None
+    if ib_root.is_dir():
+        for dev in sorted(ib_root.iterdir()):
+            state = dev / "ports" / "1" / "state"
+            try:
+                if "ACTIVE" in state.read_text():
+                    active_hca = dev.name
+                    break
+            except OSError:
+                continue
+    if active_hca is None:
+        return
+
+    layout = Layout(2, 4096)
+    memory = mmap.mmap(-1, layout.total_bytes)
+    buf = (ctypes.c_char * layout.total_bytes).from_buffer(memory)
+    proxy = Proxy(
+        world_size=2,
+        rank=0,
+        hca_names=(active_hca,),
+        gid_index=0,
+        region_ptr=ctypes.addressof(buf),
+        region_bytes=layout.total_bytes,
+        slot_bytes=4096,
+        ring=True,
+    )
+    try:
+        local = proxy.local_blob()
+        assert len(local) == blob_bytes
+        ring_window, ring_bytes = struct.unpack_from("<IQ", local, blob_bytes - 12)
+        assert ring_window == 16
+        assert ring_bytes == 2 * 2 * 16 * (128 + 65536 + 8 + 128)
+
+        with pytest.raises(RuntimeError, match=BLOB_STRUCT_ERR):
+            proxy.connect([local, local[:-8]], [[], [(0, 0)]])
+
+        bad_window = local[:-12] + struct.pack("<IQ", 8, ring_bytes)
+        with pytest.raises(RuntimeError, match="uses ring window 8"):
+            proxy.connect([local, bad_window], [[], [(0, 0)]])
+
+        bad_bytes = local[:-12] + struct.pack("<IQ", ring_window, ring_bytes // 2)
+        with pytest.raises(RuntimeError, match="uses ring window 16"):
+            proxy.connect([local, bad_bytes], [[], [(0, 0)]])
+    finally:
+        proxy.close()
+        del buf
+        memory.close()

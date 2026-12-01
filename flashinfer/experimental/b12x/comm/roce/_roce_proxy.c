@@ -166,14 +166,14 @@ _Static_assert(CTRL_CREDIT >= CTRL_READY_VL + ROCE_VARLEN_MAX_CHUNKS &&
 // Two-step ring direct writes signal 1 in RING2_SIGNAL_STRIDE ops per (HCA, peer)
 // QP. Capping signaled outstanding ops at RING2_MAX_OUTSTANDING keeps at most
 // RING2_MAX_OUTSTANDING * RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_STRIDE - 1) * 2
-// = 222 WRs in flight on a 512-deep send queue, leaving room for up to 85
-// subsequent three-WR relay ops (255 WRs) plus world=4 ring ACKs.
+// = 222 WRs in flight on a 512-deep send queue, leaving room for up to 64
+// subsequent three-WR relay ops (192 WRs) plus world=4 ring ACKs.
 #define RING2_SIGNAL_STRIDE 16u
 #define RING2_MAX_OUTSTANDING 6u
 _Static_assert((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1u)) == 0,
                "RING2_SIGNAL_STRIDE must be a power of two");
 _Static_assert(RING2_MAX_OUTSTANDING* RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_STRIDE - 1u) * 2 +
-                       (ROCE_SEND_DEPTH / 6) * 3 <=
+                       (ROCE_SEND_DEPTH / 8) * 3 <=
                    ROCE_SEND_DEPTH,
                "batched ring2 WRs must fit inside ROCE_SEND_DEPTH with queue slack");
 // run_pipe_op phase mask: reduce-scatter chunks, all-gather chunks.
@@ -193,8 +193,10 @@ _Static_assert(RING2_MAX_OUTSTANDING* RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_ST
 // The startup region, sized for the world, holds per (origin, rail, slot):
 // mailboxes, then 8-byte acknowledgment words, then outgoing descriptors.
 #define RING_CHUNK_BYTES 65536
-#define RING_WINDOW 8
+#define RING_WINDOW 16
 #define RING_COMPLETION (UINT64_C(1) << 63)
+_Static_assert((ROCE_SEND_DEPTH / 8) * 3 + ROCE_MAX_PEERS * RING_WINDOW <= ROCE_SEND_DEPTH,
+               "send queue depth must hold reserved chains plus all per-origin ring ACKs");
 typedef struct {
   uint64_t serial, target, offset, flag_offset, flag_value, nbytes, previous;
   uint8_t padding[72];
@@ -231,6 +233,8 @@ typedef struct {
   uint32_t mtu[ROCE_MAX_HCAS];
   uint32_t qp_num[ROCE_MAX_HCAS][ROCE_MAX_PEERS][ROCE_MAX_LANES];
   uint32_t lanes;
+  uint32_t ring_window;
+  uint64_t ring_bytes;
 } roce_blob_t;
 
 typedef struct {
@@ -607,6 +611,8 @@ int roce_local_blob(roce_ctx_t* c, void* out, uint64_t out_len) {
   blob.region_addr = (uint64_t)(uintptr_t)c->region;
   blob.ring_addr = (uint64_t)(uintptr_t)c->ring;
   blob.lanes = (uint32_t)c->n_lane;
+  blob.ring_window = c->ring == NULL ? 0 : (uint32_t)RING_WINDOW;
+  blob.ring_bytes = c->ring == NULL ? 0 : (uint64_t)ring_bytes(c->world);
   for (int h = 0; h < c->n_hca; h++) {
     blob.rkey[h] = c->hca[h].mr->rkey;
     blob.ring_rkey[h] = c->ring == NULL ? 0 : c->ring_mr[h]->rkey;
@@ -684,6 +690,8 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
     snprintf(c->err, sizeof(c->err), "invalid rail count %d", n_rail);
     return -1;
   }
+  const uint32_t expected_ring_window = c->ring == NULL ? 0 : (uint32_t)RING_WINDOW;
+  const uint64_t expected_ring_bytes = c->ring == NULL ? 0 : (uint64_t)ring_bytes(c->world);
   const roce_blob_t* all = (const roce_blob_t*)blobs;
   for (int p = 0; p < c->world; p++) {
     if ((all[p].ring_addr != 0) != (c->ring != NULL)) {
@@ -693,6 +701,13 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
     if (all[p].lanes != (uint32_t)c->n_lane) {
       snprintf(c->err, sizeof(c->err), "rank %d uses %u queue-pair lanes where this rank uses %d",
                p, all[p].lanes, c->n_lane);
+      return -1;
+    }
+    if (all[p].ring_window != expected_ring_window || all[p].ring_bytes != expected_ring_bytes) {
+      snprintf(c->err, sizeof(c->err),
+               "rank %d uses ring window %u (%llu bytes) where this rank uses %u (%llu bytes)", p,
+               all[p].ring_window, (unsigned long long)all[p].ring_bytes, expected_ring_window,
+               (unsigned long long)expected_ring_bytes);
       return -1;
     }
     c->peer_addr[p] = all[p].region_addr;
@@ -836,11 +851,11 @@ static int reserve_limit(roce_ctx_t* c, int h, int p, int lane, uint32_t limit) 
 }
 
 // Wait until lane `lane` of HCA h can take one more stripe to peer p. Direct stripes need two
-// requests and relay packets chain three. One sixth of the send queue (85 signaled ops, at most
-// 255 chained WRs) leaves room for up to 128 unreserved per-origin ACKs at world=16 plus provider
-// SQE overhead.
+// requests and relay packets chain three. One eighth of the send queue (64 signaled ops, at most
+// 192 chained WRs) leaves room for up to 256 unreserved per-origin ACKs at world=16 with
+// RING_WINDOW=16 plus provider SQE overhead.
 static int reserve(roce_ctx_t* c, int h, int p, int lane) {
-  return reserve_limit(c, h, p, lane, ROCE_SEND_DEPTH / 6);
+  return reserve_limit(c, h, p, lane, ROCE_SEND_DEPTH / 8);
 }
 
 // Each original sender has RING_WINDOW private mailbox slots per rail at every
@@ -969,7 +984,7 @@ static int ring_service_slot(roce_ctx_t* c, int origin, int rail, int slot) {
   c->ring_inflight[origin][rail][slot] = serial;
   int next = ring_next(c, target);
   int h = c->rail_hca[next][rail];
-  if (c->hca[h].outstanding[next][0] >= ROCE_SEND_DEPTH / 4) return 1;
+  if (c->hca[h].outstanding[next][0] >= ROCE_SEND_DEPTH / 8) return 1;
   if (next != target) {
     if (ring_submit(c, origin, rail, slot, next, box->data, c->ring_mr[h]->lkey, d) != 0) return -1;
     *pending = 2;
@@ -1563,6 +1578,9 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
       }
     }
     if (posted) {
+      if (c->ring != NULL && drain_all(c) != 0) {
+        return -1;
+      }
       idle = 0;
       continue;
     }
