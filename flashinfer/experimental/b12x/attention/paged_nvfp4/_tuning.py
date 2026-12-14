@@ -210,12 +210,20 @@ def default_config(
     )
     # On SM121 (GB10), 3 pipeline stages (24,672 B SMEM/CTA vs 32,896 B for 4
     # stages) outperforms 4 stages for non-relative-bias prefill and extend,
-    # and for D=256 split-KV factored relative bias (eliminating the 32-64 B
-    # per-thread register spills emitted at 4 stages), except when combined
-    # with row-layout attention sinks and a sliding window (where 4 stages
-    # compiles without the 56 B/thread stack spill emitted at 3 stages).
+    # for D=128 non-split global factored relative bias without row-layout
+    # sinks (row-sink shapes stay at 4 stages per PR #322), and for D=256
+    # split-KV factored relative bias (eliminating the 32-64 B per-thread
+    # register spills emitted at 4 stages), except when combined with
+    # row-layout attention sinks and a sliding window (where 4 stages compiles
+    # without the 56 B/thread stack spill emitted at 3 stages).
     use_three_stages = _is_sm121(device) and (
         not query.has_factored_relative_bias
+        or (
+            not split_kv
+            and (query.head_dim_qk, query.head_dim_vo) == (128, 128)
+            and query.window_left < 0
+            and not (query.has_sinks and query.sink_layout == "row")
+        )
         or (
             split_kv
             and (query.head_dim_qk, query.head_dim_vo) == (256, 256)
