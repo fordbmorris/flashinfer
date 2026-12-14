@@ -34,8 +34,10 @@ registers of a row with one 8-byte access; one u32 of four E4M3 block scales
 per row and K64 slice (byte ``g`` = 16-group ``g``).
 
 FC1 runs the gate and up halves of a 128-column intermediate tile in one K
-sweep, applies ``silu(alpha g) * (alpha u)`` and requantizes the BF16-rounded
-intermediate to NVFP4 with the per-expert intermediate global scale. FC2
+sweep, applies gated activation (``silu(alpha g) * (alpha u)`` by default, or
+opt-in ``situ`` with default softcap constants ``beta=4.0`` and
+``linear_beta=25.0``), and requantizes the BF16-rounded intermediate to NVFP4
+with the per-expert intermediate global scale. FC2
 stores unweighted per-route BF16 rows for the FP32 top-k sum by default, or
 scales each route by ``topk_weights`` in the epilogue and scatter-adds BF16x2
 directly into ``[tokens, H]`` ``output`` when ``fused_topk_sum=True``.
@@ -80,6 +82,11 @@ from b12x._lib.intrinsics.mma import nvfp4_mma_m16n8k64_f32_e2m1
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
+)
+from b12x.moe._shared.kernels.activations import (
+    SITU,
+    SITU_DEFAULT_BETA,
+    SITU_DEFAULT_LINEAR_BETA,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.config import _DEFAULT_MAX_SHARED_MEM
 from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
@@ -379,6 +386,7 @@ class A4PackedPrefillGemm:
         fast_quant: bool = False,
         terms: int = 1,
         warps: int = NUM_WARPS,
+        activation: str = "silu",
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
         block_m: int = BLOCK_M,
@@ -395,6 +403,14 @@ class A4PackedPrefillGemm:
             raise ValueError("terms must be 1 or 2")
         if warps not in (8, 16):
             raise ValueError("warps must be 8 or 16")
+        if activation not in ("silu", SITU):
+            raise ValueError(
+                f"A4 prefill supports 'silu' or 'situ', got {activation!r}"
+            )
+        if activation == SITU and (swiglu_limit is not None or swiglu_clamp_after_silu):
+            raise ValueError(
+                "swiglu_limit and swiglu_clamp_after_silu are invalid for situ"
+            )
         if block_m not in (64, 128):
             raise ValueError("block_m must be 64 or 128")
         if csf_inline_scales and num_experts <= 0:
@@ -414,6 +430,8 @@ class A4PackedPrefillGemm:
         self.fast_math = bool(fast_math)
         self.fast_quant = bool(fast_quant)
         self.terms = int(terms)
+        self.activation = str(activation) if self.fc1 else "silu"
+        self.is_situ = self.fc1 and self.activation == SITU
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
@@ -498,6 +516,7 @@ class A4PackedPrefillGemm:
             self.fast_math,
             self.fast_quant,
             self.terms,
+            self.activation,
             self.has_swiglu_limit,
             self.swiglu_limit,
             self.swiglu_clamp_after_silu,
@@ -1399,6 +1418,16 @@ class A4PackedPrefillGemm:
         sigmoid = cute.arch.rcp_approx(
             Float32(1.0) + cute.math.exp(-gate, fastmath=self.fast_math)
         )
+        if cutlass.const_expr(self.is_situ):
+            beta = Float32(SITU_DEFAULT_BETA)
+            linear_beta = Float32(SITU_DEFAULT_LINEAR_BETA)
+            situ_gate = (
+                beta * cute.math.tanh(gate / beta, fastmath=self.fast_math) * sigmoid
+            )
+            situ_up = linear_beta * cute.math.tanh(
+                up / linear_beta, fastmath=self.fast_math
+            )
+            return self._round(situ_gate * situ_up)
         activated = gate * sigmoid
         if cutlass.const_expr(self.has_swiglu_limit and self.swiglu_clamp_after_silu):
             if activated > Float32(self.swiglu_limit):
@@ -1626,6 +1655,7 @@ def _compile_a4_kernels(
     fast_math: bool,
     terms: int,
     warps: int,
+    activation: str = "silu",
     swiglu_limit: float | None,
     swiglu_clamp_after_silu: bool = False,
     block_m: int = BLOCK_M,
@@ -1637,12 +1667,19 @@ def _compile_a4_kernels(
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
 
+    if activation not in ("silu", SITU):
+        raise ValueError(f"A4 prefill supports 'silu' or 'situ', got {activation!r}")
+    if activation == SITU and (swiglu_limit is not None or swiglu_clamp_after_silu):
+        raise ValueError(
+            "swiglu_limit and swiglu_clamp_after_silu are invalid for situ"
+        )
+
     key = (
         int(hidden_size),
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        7,
+        8,
         int(terms),
         warps,
         swiglu_limit,
@@ -1671,7 +1708,8 @@ def _compile_a4_kernels(
     gemms = []
     for phase in ("fc1", "fc2"):
         phase_fused = bool(fused_topk_sum) and phase == "fc2"
-        phase_key = (*key, phase_fused) if phase == "fc2" else key
+        phase_activation = str(activation) if phase == "fc1" else "silu"
+        phase_key = (*key, phase_activation) if phase == "fc1" else (*key, phase_fused)
         gemms.append(
             b12x_compile(
                 A4PackedPrefillGemm(
@@ -1682,6 +1720,7 @@ def _compile_a4_kernels(
                     fast_math=fast_math,
                     terms=terms,
                     warps=warps,
+                    activation=phase_activation,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     block_m=block_m,
@@ -1712,7 +1751,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, phase_key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, phase_key
                 ),
             )
         )
@@ -1731,6 +1770,7 @@ def compile_w4a16_a4_prefill(
     fast_math: bool,
     terms: int = 1,
     warps: int = NUM_WARPS,
+    activation: str = "silu",
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
     block_m: int | None = None,
@@ -1800,6 +1840,7 @@ def compile_w4a16_a4_prefill(
         fast_math=fast_math,
         terms=terms,
         warps=warps,
+        activation=activation,
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         block_m=resolved_block_m,
