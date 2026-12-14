@@ -214,6 +214,11 @@ def default_config(
     use_three_stages = _is_sm121(device) and (
         not query.has_factored_relative_bias
         or (
+            not split_kv
+            and (query.head_dim_qk, query.head_dim_vo) == (128, 128)
+            and query.window_left < 0
+        )
+        or (
             split_kv
             and (query.head_dim_qk, query.head_dim_vo) == (256, 256)
             and not (

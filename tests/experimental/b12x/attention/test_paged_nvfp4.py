@@ -2022,10 +2022,13 @@ def test_paged_nvfp4_sm121_default_stages_cpu():
         assert [c.num_stages for _, c in audit_eligible.candidates] == [2, 3, 4]
 
         rel_query = _replace(plain_query, has_factored_relative_bias=True)
-        assert default_config(rel_query, sm121).num_stages == 4
+        expected_rel_stages = 3 if window_left < 0 else 4
+        assert default_config(rel_query, sm121).num_stages == expected_rel_stages
         assert default_config(rel_query, sm120).num_stages == 4
         rel_eligible = TUNING.eligible_plan(rel_query, sm121)
-        assert [c.num_stages for _, c in rel_eligible.candidates] == [4]
+        assert [c.num_stages for _, c in rel_eligible.candidates] == [
+            expected_rel_stages
+        ]
 
 
 @pytest.mark.parametrize("has_sinks", [False, True])
