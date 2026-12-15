@@ -507,8 +507,16 @@ def _default_config(query, device):
             or (sm120 and query.num_tokens <= 48 and query.out_features <= 5120)
             or (
                 sm121
+                and 2048 <= query.out_features < 16384
+                and (
+                    (query.num_tokens <= 32 and query.in_features >= 1536)
+                    or (query.num_tokens <= 48 and query.in_features >= 2048)
+                )
+            )
+            or (
+                sm121
                 and query.num_tokens <= 32
-                and query.out_features >= 2048
+                and query.out_features >= 16384
                 and query.in_features >= 1536
             )
         )
@@ -1338,6 +1346,30 @@ def _tuning_parameters(query, device):
             ):
                 return False
             if (
+                _is_sm121_device(device)
+                and not large_k_no_tc_gemv
+                and query.activation_mode != "quantized"
+                and 2048 <= query.out_features < 16384
+                and query.num_tokens <= 48
+                and (
+                    (query.num_tokens <= 32 and query.in_features >= 1536)
+                    or (query.num_tokens <= 48 and query.in_features >= 2048)
+                )
+            ):
+                # On GB10 (SM121, 24 MiB L2), MXFP8MultiRowTCGemv uses evict-first
+                # streaming loads and outperforms TMA DenseGemm on cold-L2
+                # multi-layer decode up to M=48 (M=32 for narrow K < 2048), whereas
+                # single-layer tuning races can favor DenseGemm via L2 residency.
+                if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
+                    return False
+                if parameters["mode"] == "quantized":
+                    return False
+                if (
+                    parameters["mode"] == "a16"
+                    and parameters["a16_backend"] == "tc_gemv"
+                ):
+                    return True
+            if (
                 query.num_tokens > 28
                 or query.activation_mode == "quantized"
                 or (
@@ -1619,7 +1651,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=77,
+    candidate_contract_version=78,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

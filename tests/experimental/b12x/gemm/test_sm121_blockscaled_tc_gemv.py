@@ -138,15 +138,38 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
     _check(32, 12288, 4096, 2, 8)
     _check(32, 2048, 4096, 1, 8)
 
-    # Below N=2048 or K=1536 at M=32, or above M=32, SM121 stays on quantized.
+    # SM121 cold-L2 decode extends TC-GEMV up to M=48 for 2048 <= N < 16384, K >= 2048.
+    for m, n, k in (
+        (33, 4096, 4096),
+        (48, 3792, 4608),
+        (48, 3280, 4608),
+        (48, 4096, 4096),
+        (48, 9216, 4608),
+    ):
+        q = _q(m, n, k)
+        cfg = TUNING.default_config(q, sm121)
+        TUNING.validate_config(q, cfg, sm121)
+        assert cfg.mode == "a16"
+        assert cfg.a16_backend == "tc_gemv"
+        choices = {c for _, c in TUNING.choices(q, sm121)}
+        assert cfg in choices
+        assert all(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices)
+
+    # Below N=2048 or K=1536 at M=32, narrow K<2048 at M>32, LMHead N>=16384 at M>32,
+    # or above M=48, SM121 stays on quantized.
     for m, n, k in (
         (32, 1024, 4096),
         (32, 4096, 1024),
-        (33, 4096, 4096),
-        (48, 4096, 4096),
+        (33, 4096, 1536),
+        (48, 16384, 4096),
+        (49, 4096, 4096),
+        (64, 4096, 4096),
     ):
         q = _q(m, n, k)
-        assert TUNING.default_config(q, sm121) == BlockscaledConfig(mode="quantized")
+        cfg = TUNING.default_config(q, sm121)
+        assert cfg == BlockscaledConfig(mode="quantized")
+        choices = {c for _, c in TUNING.choices(q, sm121)}
+        assert cfg in choices
 
     # SM120 defaults remain unchanged.
     q_sm120 = _q(4, 8192, 1536)
@@ -160,6 +183,9 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
         a16_backend="tc_gemv",
     )
     assert TUNING.default_config(_q(32, 8192, 4096), sm120) == BlockscaledConfig(
+        mode="quantized"
+    )
+    assert TUNING.default_config(_q(48, 9216, 4608), sm120) == BlockscaledConfig(
         mode="quantized"
     )
 
