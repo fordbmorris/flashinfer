@@ -84,11 +84,17 @@ DEFAULT_VARLEN_BLOCKS = 4
 DEFAULT_VARLEN_CHUNK_BYTES = 256 * 1024
 
 
-def default_pipe_threshold(world_size: int) -> int:
+def default_pipe_threshold(
+    world_size: int, *, ring: bool = False, ring_open: bool = False
+) -> int:
     """Smallest all-reduce that takes the two-shot path by default."""
     if world_size == 2:
         return 2 << 20
     if world_size == 4:
+        # On a 4-rank closed ring, 1-hop 2-step RoceRing2 avoids opposite-pair
+        # CPU mailbox relay and beats pipelined two-shot up to ~768 KiB.
+        if ring and not ring_open:
+            return 768 << 10
         return 256 << 10
     return 1 << 20
 
@@ -693,7 +699,9 @@ class RoceOneshotAllReduce:
         self.max_gather_bytes = int(max_gather_bytes)
         self.pipe_bytes = int(pipe_bytes)
         self.pipe_threshold = (
-            default_pipe_threshold(self.world_size)
+            default_pipe_threshold(
+                self.world_size, ring=self.ring, ring_open=self.ring_open
+            )
             if pipe_threshold is None
             else int(pipe_threshold)
         )
