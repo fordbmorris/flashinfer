@@ -531,6 +531,10 @@ class _WarpRouteTopK384K6Kernel:
         self.has_image_bias = bool(has_image_bias)
         self.has_valid_tokens = bool(has_valid_tokens)
         self.top_k = int(top_k)
+        if self.top_k not in _CUTE_ROUTE_TOP_KS:
+            raise ValueError(
+                f"unsupported top_k={self.top_k}; expected one of {_CUTE_ROUTE_TOP_KS}"
+            )
         self.warps_per_cta = int(warps_per_cta)
 
     @cute.jit
@@ -1501,9 +1505,7 @@ class _RouteTopKKernelDispatch:
                 top_k=req_top_k,
                 compiled_hist=compiled_hist,
             )
-            if compiled_hist is not None:
-                return attach_programs(launcher, compiled, compiled_hist)
-            return attach_programs(launcher, compiled)
+            return attach_programs(launcher, compiled, compiled_hist)
         return self._triton_kernel.warmup(*args, **kwargs)
 
 
@@ -1583,7 +1585,7 @@ def _route_topk_values(
         tl.full((BLOCK_E,), 0, dtype=tl.uint64),
     )
 
-    if TOP_K > 8:
+    if TOP_K >= 8:
         sorted_packed = tl.sort(packed, descending=True)
         top_packed = tl.gather(sorted_packed, topk_offsets, axis=0)
         has_best = topk_mask & (top_packed != 0)

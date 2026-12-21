@@ -40,7 +40,9 @@ def _reference_route_topk_fp32(
     else:
         raise ValueError(score_func)
     sel = scores if correction_bias is None else (scores + correction_bias.float())
-    _, topk_ids = torch.topk(sel, k=top_k, dim=-1, largest=True, sorted=True)
+    num_experts = sel.shape[-1]
+    order = sel.flip(-1).argsort(dim=-1, descending=True, stable=True)[:, :top_k]
+    topk_ids = num_experts - 1 - order
     topk_logits = torch.gather(x, -1, topk_ids)
     topk_scores = torch.gather(scores, -1, topk_ids)
     if renormalize:
@@ -117,9 +119,19 @@ def test_cute_route_topk_k8_eligibility_and_cache_keys_cpu() -> None:
     assert not _can_use_cute_route_topk(
         logits, num_tokens=64, num_experts=384, top_k=8, **bias_kw
     )
+    with pytest.raises(ValueError, match="unsupported top_k"):
+        _WarpRouteTopK384K6Kernel(
+            top_k=4,
+            is_bf16=True,
+            score_func="sigmoid",
+            renormalize=True,
+            has_correction_bias=False,
+            has_image_bias=False,
+            has_valid_tokens=False,
+        )
 
 
-@pytest.mark.parametrize("num_tokens", [64, 1024])
+@pytest.mark.parametrize("num_tokens", [64, 256, 1024])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("score_func", ["sigmoid", "softmax", "sqrtsoftplus"])
 def test_route_topk_e384_k8_parity_and_graph_replay_cuda(
@@ -182,11 +194,80 @@ def test_route_topk_e384_k8_parity_and_graph_replay_cuda(
     g_tl.fill_(float("nan"))
     g_ids.fill_(-1)
     g_rw.fill_(float("nan"))
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
     graph.replay()
     torch.cuda.synchronize()
+    alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    assert alloc_after == alloc_before
     assert torch.equal(g_ids, ids)
     assert torch.equal(g_rw, rw)
     assert torch.equal(g_tl, tl)
+
+
+def test_route_topk_e384_k8_branches_and_triton_parity_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import b12x.moe._shared.routing as routing_mod
+
+    device = require_b12x()
+    num_tokens = 256
+    gen = torch.Generator(device=device).manual_seed(9123)
+    logits = (
+        torch.randn(
+            (num_tokens, 384), device=device, generator=gen, dtype=torch.float32
+        )
+        * 0.5
+    ).to(torch.bfloat16)
+    cb = torch.randn((384,), device=device, generator=gen, dtype=torch.float32) * 0.1
+    image_cb = (
+        torch.randn((384,), device=device, generator=gen, dtype=torch.float32) * 0.1
+    )
+    image_mask = torch.randint(0, 2, (num_tokens,), device=device, generator=gen).bool()
+    num_valid_tokens = torch.tensor([173], dtype=torch.int32, device=device)
+
+    for renormalize in (True, False):
+        cute_tl = torch.empty((num_tokens, 8), dtype=torch.float32, device=device)
+        cute_ids = torch.empty((num_tokens, 8), dtype=torch.int32, device=device)
+        cute_rw = torch.empty((num_tokens, 8), dtype=torch.float32, device=device)
+        route_topk(
+            logits,
+            cute_tl,
+            cute_ids,
+            cute_rw,
+            renormalize=renormalize,
+            score_func="sigmoid",
+            correction_bias=cb,
+            image_correction_bias=image_cb,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            routed_scaling_factor=1.5,
+        )
+
+        triton_tl = torch.empty_like(cute_tl)
+        triton_ids = torch.empty_like(cute_ids)
+        triton_rw = torch.empty_like(cute_rw)
+        with monkeypatch.context() as mp:
+            mp.setattr(routing_mod, "_can_use_cute_route_topk", lambda *a, **kw: False)
+            route_topk(
+                logits,
+                triton_tl,
+                triton_ids,
+                triton_rw,
+                renormalize=renormalize,
+                score_func="sigmoid",
+                correction_bias=cb,
+                image_correction_bias=image_cb,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=1.5,
+            )
+        torch.cuda.synchronize()
+        assert torch.equal(cute_ids[:173], triton_ids[:173])
+        torch.testing.assert_close(cute_rw[:173], triton_rw[:173], atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(cute_tl[:173], triton_tl[:173], atol=2e-5, rtol=2e-5)
+        assert torch.all(cute_ids[173:] == -1)
+        assert torch.all(cute_rw[173:] == 0)
 
 
 def test_route_topk_out_cta_counts_rejects_top_k_8_cuda() -> None:
