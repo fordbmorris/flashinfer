@@ -1966,7 +1966,7 @@ def test_paged_nvfp4_split_kv_graph_replay_dynamic_q_sinks_and_relbias(window_le
 
 
 def test_paged_nvfp4_sm121_default_stages_cpu():
-    """SM121 defaults non-relbias and D=128 non-split global non-row-sink relbias to 3 stages."""
+    """SM121 defaults non-relbias and D=128 non-split global head-sink relbias to 3 stages."""
     from dataclasses import replace as _replace
 
     from b12x.attention.paged_nvfp4._tuning import (
@@ -2030,7 +2030,7 @@ def test_paged_nvfp4_sm121_default_stages_cpu():
         rel_default = default_config(rel_query, sm121)
         assert rel_default.split_kv is False
         expected_rel_stages = (
-            3 if (window_left < 0 and not (has_sinks and sink_layout == "row")) else 4
+            3 if (window_left < 0 and has_sinks and sink_layout == "head") else 4
         )
         assert rel_default.num_stages == expected_rel_stages
         assert default_config(rel_query, sm120).num_stages == 4
