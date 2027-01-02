@@ -7,6 +7,11 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.cuda_context import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -35,11 +40,19 @@ TUNING = make_fixed_contract(
 )
 
 
-@program_cache(scope="preparation")
+def _compile_program_context_key(query_payload, ordinal):
+    del query_payload
+    validate_cuda_ordinal(ordinal, label="Torch-order RMSNorm")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_program_context_key)
 def compile_program(query_payload, ordinal):
     from .torch_rmsnorm import _compile
 
-    return _compile(RMSNormQuery(**dict(query_payload)).hidden_size, ordinal)
+    ordinal = validate_cuda_ordinal(ordinal, label="Torch-order RMSNorm")
+    with cuda_device_context(ordinal):
+        return _compile(RMSNormQuery(**dict(query_payload)).hidden_size, ordinal)
 
 
 @dataclass(frozen=True)
@@ -66,18 +79,25 @@ def plan(query, *, device, invocation=FrozenMapping(), override=None):
     target = torch.device(device)
     if target.type != "cuda":
         raise ValueError("Torch-order RMSNorm requires CUDA")
+    if target.index is None and torch.cuda.is_available():
+        target = torch.device("cuda", torch.cuda.current_device())
 
     def materialize(selection, detected):
         del selection
         from .torch_rmsnorm import _compile
 
-        ordinal = (
-            target.index
-            if target.index is not None
-            else (None if detected is None else detected.ordinal)
-        )
-        compiled = _compile(query.hidden_size, ordinal)
-        load_programs(compiled)
+        detected_ordinal = None if detected is None else detected.ordinal
+        if detected_ordinal is None and target.index is not None:
+            ordinal = validate_cuda_ordinal(target.index, label="Torch-order RMSNorm")
+        else:
+            ordinal = validate_materialize_ordinal(
+                detected_ordinal,
+                plan_device=target,
+                label="Torch-order RMSNorm",
+            )
+        with cuda_device_context(ordinal):
+            compiled = _compile(query.hidden_size, ordinal)
+            load_programs(compiled)
         return RMSNormState(query, compiled)
 
     return Plan(

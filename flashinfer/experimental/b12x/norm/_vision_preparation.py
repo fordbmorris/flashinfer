@@ -9,6 +9,11 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.cuda_context import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -43,12 +48,22 @@ TUNING = make_fixed_contract(
 )
 
 
-@program_cache(scope="preparation")
+def _compile_vision_context_key(query_payload, ordinal):
+    del query_payload
+    validate_cuda_ordinal(ordinal, label="native vision")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_vision_context_key)
 def compile_vision(query_payload, ordinal):
     from .vision import _compile
 
+    ordinal = validate_cuda_ordinal(ordinal, label="native vision")
     query = VisionQuery(**dict(query_payload))
-    return _compile(query.operation, query.channels, query.heads, query.ratio, ordinal)
+    with cuda_device_context(ordinal):
+        return _compile(
+            query.operation, query.channels, query.heads, query.ratio, ordinal
+        )
 
 
 @dataclass(frozen=True)
@@ -80,15 +95,20 @@ def plan(
         del selection
         from .vision import _POINTER_TYPES, _compile
 
-        ordinal = (
-            target.index
-            if target.index is not None
-            else (None if detected is None else detected.ordinal)
-        )
-        compiled = _compile(
-            query.operation, query.channels, query.heads, query.ratio, ordinal
-        )
-        load_programs(compiled)
+        detected_ordinal = None if detected is None else detected.ordinal
+        if detected_ordinal is None and target.index is not None:
+            ordinal = validate_cuda_ordinal(target.index, label="native vision")
+        else:
+            ordinal = validate_materialize_ordinal(
+                detected_ordinal,
+                plan_device=target,
+                label="native vision",
+            )
+        with cuda_device_context(ordinal):
+            compiled = _compile(
+                query.operation, query.channels, query.heads, query.ratio, ordinal
+            )
+            load_programs(compiled)
         return VisionState(query, compiled, _POINTER_TYPES)
 
     return Plan(

@@ -15,6 +15,11 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.cuda_context import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x._lib.utils.device import (
     cuda_stream_to_int,
     is_cuda_stream_capturing,
@@ -71,10 +76,12 @@ class _BlockFP8Compiled:
     dense: object | None = None
 
 
-def _block_fp8_pdl_context_key(_query_payload, _config_payload, ordinal, _sm_count):
+def _block_fp8_pdl_context_key(query_payload, config_payload, ordinal, sm_count):
+    del query_payload, config_payload, sm_count
     from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 
-    return (prefill_128x256_pdl_enabled(int(ordinal)),)
+    ordinal = validate_cuda_ordinal(ordinal, label="block-FP8 linear")
+    return (prefill_128x256_pdl_enabled(ordinal),)
 
 
 @program_cache(scope="preparation", context_key=_block_fp8_pdl_context_key)
@@ -82,6 +89,7 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
     """Compile the exact selected native branch from metadata."""
     from b12x._lib.quant.mxfp8_rows import _get_compiled_mxfp8_rows_quant
 
+    ordinal = validate_cuda_ordinal(ordinal, label="block-FP8 linear")
     query = BlockFp8LinearQuery(**dict(query_payload))
     config = DenseGemmConfig(**dict(config_payload))
 
@@ -98,7 +106,7 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
 
     lowering = _dense_lowering(query, config, _Device())
     subgroup_width, threads = (8, 128) if query.max_tokens <= 8 else (4, 256)
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         quantize = _get_compiled_mxfp8_rows_quant(
             _physical_mxfp8_k(query.in_features),
             _dtype(query.source_dtype),
@@ -518,24 +526,33 @@ def plan(
         )
 
     def materialize(selection, device):
-        config = selection.config
-        programs = compile_block_fp8(
-            compile_query,
-            TUNING.encode_config(config),
-            device.ordinal,
-            device.identity.sm_count,
+        ordinal = validate_materialize_ordinal(
+            None if device is None else device.ordinal,
+            plan_device=caps.device,
+            label="block-FP8 linear",
         )
-        load_programs(programs)
-        resolved_device = torch.device("cuda", device.ordinal)
-        lowering = programs.lowering
+        config = selection.config
+        resolved_device = torch.device("cuda", ordinal)
+        with cuda_device_context(ordinal):
+            programs = compile_block_fp8(
+                compile_query,
+                TUNING.encode_config(config),
+                ordinal,
+                device.identity.sm_count,
+            )
+            load_programs(programs)
+            lowering = programs.lowering
+            alpha_one = (
+                _module__lib_dense_gemm_buffers._cached_alpha_one(resolved_device)
+                if lowering.alpha_is_one
+                else None
+            )
         core = _module__lib_dense_gemm_preparation._DenseExecutionState(
             lowering,
             resolved_device,
             programs.dense["gemm"],
             programs.dense.get("reduce"),
-            _module__lib_dense_gemm_buffers._cached_alpha_one(resolved_device)
-            if lowering.alpha_is_one
-            else None,
+            alpha_one,
         )
         workspace_nbytes = _workspace_nbytes(lowering)
         return _BlockFP8ExecutionState(

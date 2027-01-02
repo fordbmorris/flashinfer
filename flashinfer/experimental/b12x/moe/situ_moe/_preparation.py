@@ -21,6 +21,11 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
+from b12x._lib.utils.cuda_context import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
@@ -177,7 +182,15 @@ def _compile_key(
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
 
-@program_cache(scope="preparation")
+def _compile_situ_moe_context_key(
+    query_payload, config_payload, ordinal, use_pdl: bool = False
+):
+    del query_payload, config_payload, use_pdl
+    validate_cuda_ordinal(ordinal, label="SiTU MoE")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_situ_moe_context_key)
 def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = False):
     import cutlass
 
@@ -200,6 +213,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
         SituSmallRoutePackKernel,
     )
 
+    ordinal = validate_cuda_ordinal(ordinal, label="SiTU MoE")
     query = SituMoeQuery(**dict(query_payload))
     config = SituMoeConfig.from_config(FrozenMapping(config_payload))
     validate_query(query)
@@ -210,7 +224,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
     programs = {}
     is_nvfp4 = query.weight_format == "nvfp4"
 
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         stream = current_cuda_stream()
         # 1. Input & intermediate quantizers (capacity-independent)
         quant_fc1_key = (query.weight_format, query.hidden, int(use_pdl))
@@ -1414,23 +1428,31 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         return MemoryRequirements(scratch=specs)
 
     def materialize(selection, detected):
-        cfg = selection.config
-        dev = torch.device("cuda", detected.ordinal)
-        use_pdl = _situ_pdl_enabled(dev, cfg)
-        programs = compile_situ_moe(
-            _compile_query_payload(query, cfg),
-            FrozenMapping(cfg.to_dict()),
-            detected.ordinal,
-            use_pdl,
+        ordinal = validate_materialize_ordinal(
+            None if detected is None else detected.ordinal,
+            plan_device=device,
+            label="SiTU MoE",
         )
-        load_programs(programs)
+        cfg = selection.config
+        dev = torch.device("cuda", ordinal)
+        with cuda_device_context(ordinal):
+            use_pdl = _situ_pdl_enabled(dev, cfg)
+            programs = compile_situ_moe(
+                _compile_query_payload(query, cfg),
+                FrozenMapping(cfg.to_dict()),
+                ordinal,
+                use_pdl,
+            )
+            load_programs(programs)
+            dummy_u32 = allocate_constant((1,), dtype=torch.uint32, device=dev).zero_()
+            dummy_i32 = allocate_constant((1,), dtype=torch.int32, device=dev).zero_()
         state = PreparedSituMoe(
             query=query,
             config=cfg,
             device=dev,
             programs=programs,
-            dummy_u32=allocate_constant((1,), dtype=torch.uint32, device=dev).zero_(),
-            dummy_i32=allocate_constant((1,), dtype=torch.int32, device=dev).zero_(),
+            dummy_u32=dummy_u32,
+            dummy_i32=dummy_i32,
         )
         return attach_programs(state, *programs.values())
 

@@ -21,6 +21,11 @@ import os
 import sys
 import threading
 import torch
+from b12x._lib.utils.cuda_context import (  # noqa: F401
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x._lib.utils.dtypes import _hardware_info_cache, _num_sm_cache
 
 
@@ -949,25 +954,6 @@ def effective_cooperative_sms(
     if reserve_sms >= active_sms:
         raise ValueError(f"reserve_sms must be in [0, {active_sms}), got {reserve_sms}")
     return active_sms - reserve_sms
-
-
-def cuda_device_context(
-    device: torch.device | int | str | None,
-):
-    """Return ``torch.cuda.device(device)`` for CUDA devices when CUDA is available.
-
-    Returns ``nullcontext()`` when CUDA is unavailable or ``device`` is ``None``,
-    a boolean, a negative integer, or a non-CUDA device (including string names
-    such as ``"cpu"`` or ``"meta"``).
-    """
-    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
-        return nullcontext()
-    if isinstance(device, int):
-        return torch.cuda.device(device) if device >= 0 else nullcontext()
-    dev = torch.device(device) if isinstance(device, str) else device
-    if isinstance(dev, torch.device) and dev.type == "cuda":
-        return torch.cuda.device(dev)
-    return nullcontext()
 
 
 @torch._dynamo.disable
