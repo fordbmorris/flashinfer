@@ -1312,6 +1312,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
 ) -> Callable:
     """Compile and cache 288-thread fused ``sh_up + SwiGLU + MXFP8Quant`` launcher."""
     use_pdl = prefill_128x256_pdl_enabled(device_ordinal)
+    sk_explicit = use_streamk is not None
     sk_enabled = (
         _prefill_128x256_streamk_enabled() if use_streamk is None else bool(use_streamk)
     ) and (k >= STREAMK_MIN_K_TILES * 64)
@@ -1470,7 +1471,14 @@ def _get_compiled_prefill_128x256_swiglu_quant(
             # in _prefill_128x256.py. Wait-free last-finisher reduction runs
             # non-cooperatively with zero SM co-residency floor, so no active-SM
             # probe or Green Context DP fallback is needed.
-            rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
+            auto_ok = sk_explicit or streamk_should_auto_enable(
+                m, n_half, 1, k, sm_count, tile_n=128
+            )
+            rem_tiles = (
+                streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
+                if auto_ok
+                else 0
+            )
             partial_slots = streamk_partial_slots(rem_tiles, sm_count, k // 64)
             if partial_slots > 0:
                 sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(

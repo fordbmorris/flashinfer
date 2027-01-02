@@ -957,3 +957,40 @@ def test_sm121_blockscaled_nvfp4_and_dsmem_compact_search_predicates() -> None:
         c.a16_backend == "tc_gemv" and c.split_k == 2 and c.tc_gemv_dsmem is True
         for c in sh2_aud
     )
+
+
+def test_streamk_auto_enable_guards_short_k_single_wave_shapes() -> None:
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        STREAMK_AUTO_1WAVE_MIN_K,
+        streamk_rem_tiles,
+        streamk_should_auto_enable,
+    )
+
+    assert STREAMK_AUTO_1WAVE_MIN_K == 3072
+
+    # Short-K single-wave shapes (full_waves == 0, k < 3072) stay off in auto mode
+    # even though explicit Stream-K remains eligible via streamk_rem_tiles.
+    for m, n, k, sm, tile_n in (
+        (1024, 512, 1024, 48, 256),  # author_1w dense (16 tiles)
+        (1024, 512, 1024, 48, 128),  # author_1w SwiGLU (32 tiles)
+        (1024, 512, 2048, 48, 256),  # 1-wave K=2048 dense
+        (1024, 512, 2048, 48, 128),  # 1-wave K=2048 SwiGLU
+        (2432, 512, 1024, 48, 256),  # war_2peer_klen2 dense (38 tiles)
+        (2432, 256, 1024, 48, 128),  # war_2peer_klen2 SwiGLU (38 tiles)
+        (128, 512, 2048, 48, 256),  # smallm_128 dense (2 tiles)
+    ):
+        assert streamk_rem_tiles(m, n, 1, k, sm, tile_n=tile_n) > 0
+        assert streamk_should_auto_enable(m, n, 1, k, sm, tile_n=tile_n) is False
+
+    # Deep-K single-wave shapes (k >= 3072) and multi-wave shapes remain eligible.
+    for m, n, k, sm, tile_n in (
+        (256, 2048, 4096, 48, 256),
+        (256, 1024, 4096, 48, 128),
+        (1536, 1536, 4096, 48, 256),
+        (2048, 2560, 3072, 48, 256),
+        (2048, 5120, 5120, 48, 256),
+        (1024, 5120, 4096, 188, 256),
+        (3072, 1792, 5120, 188, 256),
+        (4224, 5120, 768, 188, 256),
+    ):
+        assert streamk_should_auto_enable(m, n, 1, k, sm, tile_n=tile_n) is True

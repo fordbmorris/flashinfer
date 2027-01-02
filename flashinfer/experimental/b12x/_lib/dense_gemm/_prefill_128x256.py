@@ -136,6 +136,9 @@ STREAMK_MAX_PARTIAL_SLOTS = (
 )  # Disjoint per-peer partial slots (<= 2 * (sm_count - 1))
 STREAMK_LOCKS_BYTES = STREAMK_LOCKS_WORDS * 4  # 1024 B
 STREAMK_MIN_K_TILES = 8  # K >= 512 (>= 4 K=128 pairs)
+STREAMK_AUTO_1WAVE_MIN_K = (
+    3072  # 1-wave auto-SK needs K >= 3072 (>= 48 BK64 tiles) to amortize reduction
+)
 
 
 def streamk_partial_slots(
@@ -178,12 +181,20 @@ def streamk_should_auto_enable(
     tile_m: int = 128,
     tile_n: int = 256,
 ) -> bool:
-    """Return True when auto-policy should select Stream-K (gating tiny-tail shapes)."""
+    """Return True when auto-policy should select Stream-K.
+
+    Gates tiny-tail multi-wave shapes (``full_waves > 8`` and tail < 4% of
+    total tiles) as well as short-K single-wave shapes (``full_waves == 0`` and
+    ``k < STREAMK_AUTO_1WAVE_MIN_K``) where partial-reduction overhead exceeds
+    pure-DP execution.
+    """
     if streamk_rem_tiles(m, n, l, k, sm_count, tile_m=tile_m, tile_n=tile_n) <= 0:
         return False
     total_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
     full_waves = total_tiles // sm_count
     rem_tiles = total_tiles % sm_count
+    if full_waves == 0 and k < STREAMK_AUTO_1WAVE_MIN_K:
+        return False
     return full_waves <= 8 or (rem_tiles / total_tiles) >= 0.04
 
 
@@ -1704,6 +1715,74 @@ class Prefill128x256Mxfp8Kernel:
         return sk_tiles
 
     @cute.jit
+    def _streamk_partition_work(
+        self,
+        rem_tiles: Int32,
+        k_pair_cnt: Int32,
+        bid: Int32,
+        grid_x: Int32,
+    ):
+        """Partition ``rem_tiles * k_pair_cnt`` K=128 work units across ``grid_x`` CTAs.
+
+        When ``grid_x`` is an exact integer multiple ``aligned_c >= 2`` of
+        ``rem_tiles`` (and ``k_pair_cnt >= aligned_c``), assign each tile
+        ``aligned_c`` dedicated CTAs directly instead of flat unit striding.
+        This preserves identical per-CTA compute balance (``floor/ceil(k_pair_cnt / aligned_c)``)
+        while eliminating redundant cross-tile boundary segments and reducing
+        peers per tile from ``aligned_c + 1`` to ``aligned_c``.
+        """
+        total_sk_units = rem_tiles * k_pair_cnt
+        active_sk_ctas = grid_x
+        if total_sk_units < active_sk_ctas:
+            active_sk_ctas = total_sk_units
+        u_start = Int32(0)
+        u_end = Int32(0)
+        sk_base = Int32(0)
+        sk_extra = Int32(0)
+        sk_big_units = Int32(0)
+        aligned_c = Int32(0)
+        if (
+            grid_x >= rem_tiles * Int32(2)
+            and (grid_x % rem_tiles) == Int32(0)
+            and k_pair_cnt >= (grid_x // rem_tiles)
+        ):
+            aligned_c = grid_x // rem_tiles
+            a_slot = bid // aligned_c
+            a_peer = bid - a_slot * aligned_c
+            p_base = k_pair_cnt // aligned_c
+            p_extra = k_pair_cnt - p_base * aligned_c
+            p_big = p_extra * (p_base + Int32(1))
+            off = Int32(0)
+            cnt = Int32(0)
+            if a_peer < p_extra:
+                off = a_peer * (p_base + Int32(1))
+                cnt = p_base + Int32(1)
+            else:
+                off = p_big + (a_peer - p_extra) * p_base
+                cnt = p_base
+            u_start = a_slot * k_pair_cnt + off
+            u_end = u_start + cnt
+        else:
+            sk_base = total_sk_units // grid_x
+            sk_extra = total_sk_units - sk_base * grid_x
+            sk_big_units = sk_extra * (sk_base + Int32(1))
+            if bid < sk_extra:
+                u_start = bid * (sk_base + Int32(1))
+                u_end = u_start + (sk_base + Int32(1))
+            else:
+                u_start = sk_big_units + (bid - sk_extra) * sk_base
+                u_end = u_start + sk_base
+        return (
+            u_start,
+            u_end,
+            sk_base,
+            sk_extra,
+            sk_big_units,
+            active_sk_ctas,
+            aligned_c,
+        )
+
+    @cute.jit
     def _streamk_peer_range(
         self,
         sk_slot_r: Int32,
@@ -1712,20 +1791,25 @@ class Prefill128x256Mxfp8Kernel:
         sk_base: Int32,
         safe_sk_base: Int32,
         sk_extra: Int32,
+        aligned_c: Int32,
     ):
         """Return inclusive ``(first_bid, last_bid)`` CTA range contributing to ``sk_slot_r``."""
-        tile_u_start_r = sk_slot_r * k_pair_cnt
-        tile_u_last_r = tile_u_start_r + k_pair_cnt - Int32(1)
         first_bid = Int32(0)
-        if tile_u_start_r < sk_big_units:
-            first_bid = tile_u_start_r // (sk_base + Int32(1))
-        else:
-            first_bid = sk_extra + (tile_u_start_r - sk_big_units) // safe_sk_base
         last_bid = Int32(0)
-        if tile_u_last_r < sk_big_units:
-            last_bid = tile_u_last_r // (sk_base + Int32(1))
+        if aligned_c > Int32(0):
+            first_bid = sk_slot_r * aligned_c
+            last_bid = first_bid + aligned_c - Int32(1)
         else:
-            last_bid = sk_extra + (tile_u_last_r - sk_big_units) // safe_sk_base
+            tile_u_start_r = sk_slot_r * k_pair_cnt
+            tile_u_last_r = tile_u_start_r + k_pair_cnt - Int32(1)
+            if tile_u_start_r < sk_big_units:
+                first_bid = tile_u_start_r // (sk_base + Int32(1))
+            else:
+                first_bid = sk_extra + (tile_u_start_r - sk_big_units) // safe_sk_base
+            if tile_u_last_r < sk_big_units:
+                last_bid = tile_u_last_r // (sk_base + Int32(1))
+            else:
+                last_bid = sk_extra + (tile_u_last_r - sk_big_units) // safe_sk_base
         return first_bid, last_bid
 
     @cute.jit
@@ -1747,17 +1831,18 @@ class Prefill128x256Mxfp8Kernel:
 
         Before writing to scratch, thread 0 probes ``sk_locks[sk_slot]`` with
         ``ld.acquire.gpu``. When all other ``num_peers - 1`` peers have already
-        published (and either ``num_peers == 2`` or ``bid == first_bid``), this
-        CTA is the unique last finisher: it resets ``sk_locks[sk_slot]`` to 0,
-        skips writing its own 128 KiB partial slot, and reduces directly into
-        its live accumulators. Otherwise, the CTA stores its 128 FP32
-        accumulators to a private disjoint partial slot, increments
-        ``sk_locks[sk_slot]`` via ``atom.acq_rel.gpu.global.add.u32``, and
-        exits immediately if earlier peers remain; the CTA observing
-        ``old + 1 == num_peers`` resets ``sk_locks[sk_slot]`` to 0, reduces all
-        peers in canonical ``first_bid..last_bid`` IEEE-754 order, and returns
-        ``True`` to run the epilogue. Zero spin-waits, zero SM co-residency
-        requirements.
+        published and ``bid <= first_bid + 1`` (covering all 2-peer tiles plus
+        both ``first_bid`` and ``first_bid + 1`` on ``>= 3``-peer tiles via
+        strict IEEE-754 FP32 commutativity ``a + b == b + a``), this CTA is the
+        unique last finisher: it resets ``sk_locks[sk_slot]`` to 0, skips
+        writing its own 128 KiB partial slot, and reduces directly into its
+        live accumulators. Otherwise, the CTA stores its 128 FP32 accumulators
+        to a private disjoint partial slot, increments ``sk_locks[sk_slot]``
+        via ``atom.acq_rel.gpu.global.add.u32``, and exits immediately if
+        earlier peers remain; the CTA observing ``old + 1 == num_peers`` resets
+        ``sk_locks[sk_slot]`` to 0, reduces all peers in canonical
+        ``first_bid..last_bid`` IEEE-754 order, and returns ``True`` to run the
+        epilogue. Zero spin-waits, zero SM co-residency requirements.
         """
         lock_addr = get_ptr_as_int64(sk_locks, Int64(sk_slot))
         num_peers = last_bid - first_bid + Int32(1)
@@ -1769,9 +1854,8 @@ class Prefill128x256Mxfp8Kernel:
         # Fast-skip probe: if all other (num_peers - 1) peers have already
         # published their partials and incremented sk_locks[sk_slot], this CTA
         # is guaranteed to be the unique last finisher. The predicate below
-        # matches the reduction branch partition (2-peer fast path or
-        # bid == first_bid on >= 3 peers) so a fast-skip winner never enters the
-        # else branch that reads my_slot.
+        # matches the reduction branch partition (bid <= first_bid + 1) so a
+        # fast-skip winner never enters the else branch that reads my_slot.
         # Keep fast-skip and slow-path broadcasts in disjoint words
         # (sk_winner_s[0] vs sk_winner_s[1]) so a slow-path non-winner that
         # skips the epilogue and loops into a short k_len < ab_stage segment
@@ -1780,7 +1864,7 @@ class Prefill128x256Mxfp8Kernel:
             seen = Int32(ld_acquire_gpu_u32(lock_addr))
             fast_skip = Int32(0)
             if seen == num_peers - Int32(1):
-                if (last_bid == first_bid + Int32(1)) or (bid == first_bid):
+                if bid <= first_bid + Int32(1):
                     fast_skip = Int32(1)
                     st_global_release_i32(lock_addr, Int32(0))
             sk_winner_s[0] = fast_skip
@@ -1820,29 +1904,25 @@ class Prefill128x256Mxfp8Kernel:
             is_winner = sk_winner_s[1] == Int32(1)
 
         if is_winner:
-            peer = first_bid
-            peer_end = last_bid
-            if last_bid == first_bid + Int32(1):
-                # 2-peer fast path: IEEE-754 FP32 addition is commutative
-                # (a + b == b + a), so accumulate only the single other peer
-                # directly into registers without re-reading my_slot.
-                if bid == last_bid:
-                    peer = first_bid
-                    peer_end = first_bid
-                else:
-                    peer = last_bid
-                    peer_end = last_bid
-            elif bid == first_bid:
-                # >= 3 peers and first_bid finished last: accumulators already
-                # hold first_bid, so accumulate remaining peers left-to-right.
-                peer = first_bid + Int32(1)
+            # Commutative direct-register path for bid <= first_bid + 1 (all
+            # 2-peer tiles plus first_bid and first_bid + 1 on >= 3-peer tiles):
+            # IEEE-754 FP32 addition is strictly commutative (a + b == b + a),
+            # so bid == first_bid + 1 adds first_bid first, then continues
+            # left-to-right across first_bid + 2..last_bid without re-reading
+            # my_slot. Single unrolled inner loop keeps regs <= 168, 0 B stack.
+            use_comm = bid <= first_bid + Int32(1)
+            step = Int32(0)
+            n_steps = num_peers
+            if use_comm:
+                n_steps = num_peers - Int32(1)
             else:
-                # >= 3 peers: accumulate strictly left-to-right across
-                # first_bid..last_bid for bit-exact determinism regardless of
-                # CTA completion order (single unrolled inner loop keeps
-                # register count <= 168 with 0 B stack).
                 accumulators.fill(0.0)
-            while peer <= peer_end:
+            while step < n_steps:
+                peer = first_bid + step
+                if use_comm:
+                    peer = first_bid + Int32(1) + step
+                    if bid == first_bid + Int32(1) and step == Int32(0):
+                        peer = first_bid
                 p_slot = peer
                 if peer == last_bid:
                     p_slot = last_slot
@@ -1860,7 +1940,7 @@ class Prefill128x256Mxfp8Kernel:
                         acc4[1] = acc4[1] + u32_as_f32(q1)
                         acc4[2] = acc4[2] + u32_as_f32(q2)
                         acc4[3] = acc4[3] + u32_as_f32(q3)
-                peer = peer + Int32(1)
+                step = step + Int32(1)
         return is_winner
 
     @cute.jit
@@ -2621,21 +2701,18 @@ class Prefill128x256Mxfp8Kernel:
         sk_extra = Int32(0)
         sk_big_units = Int32(0)
         active_sk_ctas = Int32(0)
+        aligned_c = Int32(0)
         if cutlass.const_expr(self.use_streamk_codegen):
             if sk_active > Int32(0):
-                total_sk_units = rem_tiles * k_pair_cnt
-                active_sk_ctas = grid_x
-                if total_sk_units < active_sk_ctas:
-                    active_sk_ctas = total_sk_units
-                sk_base = total_sk_units // grid_x
-                sk_extra = total_sk_units - sk_base * grid_x
-                sk_big_units = sk_extra * (sk_base + Int32(1))
-                if bid < sk_extra:
-                    u_start = bid * (sk_base + Int32(1))
-                    u_end = u_start + (sk_base + Int32(1))
-                else:
-                    u_start = sk_big_units + (bid - sk_extra) * sk_base
-                    u_end = u_start + sk_base
+                (
+                    u_start,
+                    u_end,
+                    sk_base,
+                    sk_extra,
+                    sk_big_units,
+                    active_sk_ctas,
+                    aligned_c,
+                ) = self._streamk_partition_work(rem_tiles, k_pair_cnt, bid, grid_x)
 
         mainloop_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.ab_stage
@@ -2825,6 +2902,7 @@ class Prefill128x256Mxfp8Kernel:
                                 sk_base,
                                 safe_sk_base,
                                 sk_extra,
+                                aligned_c,
                             )
                             run_epilogue = self._streamk_reduce_acc(
                                 sk_slot_r,
@@ -4081,21 +4159,18 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         sk_extra = Int32(0)
         sk_big_units = Int32(0)
         active_sk_ctas = Int32(0)
+        aligned_c = Int32(0)
         if cutlass.const_expr(self.use_streamk_codegen):
             if sk_active > Int32(0):
-                total_sk_units = rem_tiles * k_pair_cnt
-                active_sk_ctas = grid_x
-                if total_sk_units < active_sk_ctas:
-                    active_sk_ctas = total_sk_units
-                sk_base = total_sk_units // grid_x
-                sk_extra = total_sk_units - sk_base * grid_x
-                sk_big_units = sk_extra * (sk_base + Int32(1))
-                if bid < sk_extra:
-                    u_start = bid * (sk_base + Int32(1))
-                    u_end = u_start + (sk_base + Int32(1))
-                else:
-                    u_start = sk_big_units + (bid - sk_extra) * sk_base
-                    u_end = u_start + sk_base
+                (
+                    u_start,
+                    u_end,
+                    sk_base,
+                    sk_extra,
+                    sk_big_units,
+                    active_sk_ctas,
+                    aligned_c,
+                ) = self._streamk_partition_work(rem_tiles, k_pair_cnt, bid, grid_x)
 
         mainloop_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.ab_stage
@@ -4269,6 +4344,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                                 sk_base,
                                 safe_sk_base,
                                 sk_extra,
+                                aligned_c,
                             )
                             run_epilogue = self._streamk_reduce_acc(
                                 sk_slot_r,

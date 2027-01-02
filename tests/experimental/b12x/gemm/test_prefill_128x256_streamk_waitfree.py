@@ -41,6 +41,14 @@ def _simulate_slot_assignment(
     sk_big_units = sk_extra * (sk_base + 1)
     safe_sk_base = max(sk_base, 1)
 
+    aligned_c = (
+        grid_x // sk_tiles
+        if grid_x >= 2 * sk_tiles
+        and grid_x % sk_tiles == 0
+        and k_pair_cnt >= (grid_x // sk_tiles)
+        else 0
+    )
+
     def _owner_bid(u: int) -> int:
         if u < sk_big_units:
             return u // (sk_base + 1)
@@ -49,7 +57,18 @@ def _simulate_slot_assignment(
     slot_to_writers: dict[int, list[tuple[int, int]]] = {}
     max_slot = -1
     for bid in range(grid_x):
-        if bid < sk_extra:
+        if aligned_c > 0:
+            a_slot, a_peer = divmod(bid, aligned_c)
+            p_base, p_extra = divmod(k_pair_cnt, aligned_c)
+            if a_peer < p_extra:
+                off = a_peer * (p_base + 1)
+                cnt = p_base + 1
+            else:
+                off = p_extra * (p_base + 1) + (a_peer - p_extra) * p_base
+                cnt = p_base
+            u_start = a_slot * k_pair_cnt + off
+            u_end = u_start + cnt
+        elif bid < sk_extra:
             u_start = bid * (sk_base + 1)
             u_end = u_start + (sk_base + 1)
         else:
@@ -66,8 +85,12 @@ def _simulate_slot_assignment(
             work_end = seg_u_start
             if is_first and is_last:
                 continue
-            first_bid = _owner_bid(tile_u_start)
-            last_bid = _owner_bid(tile_u_end - 1)
+            if aligned_c > 0:
+                first_bid = sk_slot * aligned_c
+                last_bid = first_bid + aligned_c - 1
+            else:
+                first_bid = _owner_bid(tile_u_start)
+                last_bid = _owner_bid(tile_u_end - 1)
             assert first_bid < last_bid < active_sk_ctas
             assert first_bid <= bid <= last_bid
             last_slot_offset = sk_slot if sk_tiles < active_sk_ctas else first_bid
@@ -770,3 +793,28 @@ def test_cuda_prefill_128x256_streamk_short_2peer_segment_war_safety() -> None:
         else:
             assert torch.equal(c_sk, dense_ref)
             assert torch.equal(qv_sk, qv_ref) and torch.equal(qsm_sk, qsm_ref)
+
+
+@pytest.mark.cpu_only
+def test_streamk_tile_aligned_partition_eliminates_cross_tile_splits() -> None:
+    """Exact-divisor 1-wave shapes (e.g. 16 tiles on 48 SMs, K=4096) assign c dedicated CTAs/tile."""
+    for sk_tiles, grid_x, k_tiles in (
+        (16, 48, 64),  # smallm_256_n2048_k4096 on SM121 (3 CTAs/tile, 0 cross-tile)
+        (8, 48, 64),  # smallm_128_n2048_k4096 on SM121 (6 CTAs/tile)
+        (47, 188, 64),  # exact-divisor 1-wave on SM120 (4 CTAs/tile, k_pairs=32 >= 4)
+        (4, 188, 96),  # exact-divisor 1-wave on SM120 (47 CTAs/tile, k_pairs=48 >= 47)
+    ):
+        max_slot, writers = _simulate_slot_assignment(sk_tiles, grid_x, k_tiles)
+        budget = streamk_partial_slots(sk_tiles, grid_x, k_tiles)
+        assert max_slot < budget
+        # Every CTA contributes to exactly one tile -> total partial segments == grid_x.
+        assert sum(len(v) for v in writers.values()) == grid_x
+        c = grid_x // sk_tiles
+        tile_peers: dict[int, set[int]] = {}
+        for pairs in writers.values():
+            assert len(pairs) == 1
+            sk_slot, bid = pairs[0]
+            tile_peers.setdefault(sk_slot, set()).add(bid)
+        assert len(tile_peers) == sk_tiles
+        for sk_slot, bids in tile_peers.items():
+            assert bids == set(range(sk_slot * c, (sk_slot + 1) * c))
