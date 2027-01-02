@@ -571,6 +571,7 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
     from b12x.norm.mhc._tuning import MhcConfig, _fused_config, _gram_proj_config
 
     _preparation._compile_mhc.cache_clear()
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     monkeypatch.setattr(
         _preparation.torch.cuda,
