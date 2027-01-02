@@ -325,10 +325,6 @@ def run_encoded_dense_rope(
 ) -> bool:
     """Launch a fused Q-RoPE MXFP8 DenseGemm over pre-encoded MXFP8 row bases."""
     target_device = rope_runner.alpha_one.device
-    if target_device.type != "cuda":
-        raise ValueError(
-            f"run_encoded_dense_rope requires a CUDA runner device, got {target_device}"
-        )
     validate_operand_devices(
         target_device,
         ("values_base", values_base),

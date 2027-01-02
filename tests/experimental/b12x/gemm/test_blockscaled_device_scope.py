@@ -776,6 +776,17 @@ def test_run_encoded_dense_rope_and_swiglu_down_state_run_scope_to_target_device
             None,
         )
     with pytest.raises(ValueError, match="stream must be on the operand device"):
+        _epilogues.run_encoded_dense_rope(
+            rope_runner,
+            values,
+            mma,
+            w_vals,
+            w_mma,
+            out,
+            angles,
+            stream=fake_stream_dev0,
+        )
+    with pytest.raises(ValueError, match="stream must be on the operand device"):
         _epilogues.run_tc_gemv_rope(
             tc_runner,
             src_bf16,
@@ -829,6 +840,92 @@ def test_run_encoded_dense_rope_and_swiglu_down_state_run_scope_to_target_device
             cpu_out,
         )
     assert state["current"] == 0
+
+
+def test_run_encoded_dense_rope_cpu_mock_runner_enforces_parity_and_skips_cuda_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CPU mock DenseRopeRunner succeeds on all-CPU operands without entering torch.cuda.device and fails closed on CUDA operands or streams."""
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    class _FakeCudaStream:
+        def __init__(self, device, cuda_stream: int):
+            self.device = device
+            self.cuda_stream = cuda_stream
+
+    def _forbid_device(_dev):
+        raise AssertionError(
+            "torch.cuda.device must not be entered for a CPU DenseRopeRunner"
+        )
+
+    monkeypatch.setattr(torch.cuda, "device", _forbid_device)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeCudaStream)
+
+    cpu_runner = _epilogues.DenseRopeRunner(
+        runner=lambda **kw: calls.append(
+            (tuple(kw["a_tensor_gpu"].shape), tuple(kw["c_tensor_gpu"].shape))
+        ),
+        alpha_one=torch.ones((1,), dtype=torch.float32),
+        lowering=None,
+        rows=16,
+        head_dim=128,
+        rope_dim=64,
+        rope_split=True,
+        rope_inverse=False,
+    )
+    values = torch.zeros((16, 128), dtype=torch.float8_e4m3fn)
+    mma = torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8)
+    w_vals = torch.zeros((128, 128), dtype=torch.float8_e4m3fn)
+    w_mma = torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8)
+    out = torch.zeros((16, 128), dtype=torch.bfloat16)
+    angles = torch.zeros((16, 64), dtype=torch.float32)
+
+    for cuda_avail in (False, True):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda _v=cuda_avail: _v)
+        assert (
+            _epilogues.run_encoded_dense_rope(
+                cpu_runner, values, mma, w_vals, w_mma, out, angles
+            )
+            is True
+        )
+    assert calls == [((16, 128, 1), (16, 128, 1)), ((16, 128, 1), (16, 128, 1))]
+
+    # CUDA operands and CUDA streams fail closed against a CPU runner without invoking it.
+    before = len(calls)
+    with pytest.raises(ValueError, match="angles must reside on cpu, got cuda:0"):
+        _epilogues.run_encoded_dense_rope(
+            cpu_runner,
+            values,
+            mma,
+            w_vals,
+            w_mma,
+            out,
+            _FakeCudaTensor(torch.device("cuda", 0), (16, 64), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="values_base must reside on cpu, got cuda:1"):
+        _epilogues.run_encoded_dense_rope(
+            cpu_runner,
+            _FakeCudaTensor(
+                torch.device("cuda", 1), (16, 128), dtype=torch.float8_e4m3fn
+            ),
+            mma,
+            w_vals,
+            w_mma,
+            out,
+            angles,
+        )
+    with pytest.raises(ValueError, match="stream must be on the operand device"):
+        _epilogues.run_encoded_dense_rope(
+            cpu_runner,
+            values,
+            mma,
+            w_vals,
+            w_mma,
+            out,
+            angles,
+            stream=_FakeCudaStream(torch.device("cuda", 0), 1000),
+        )
+    assert len(calls) == before
 
 
 def test_quantized_epilogues_reject_cross_device_operands_and_runner() -> None:
