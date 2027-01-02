@@ -2715,7 +2715,9 @@ def test_cluster_allreduce_post_y_norm_zero_register_spills():
 
     ordinal = int(torch.cuda.current_device())
     cache_dir = (
-        str(_b12x_compiler._disk_cache_root())
+        str(_b12x_compiler._cute_compile_cache_dir())
+        if hasattr(_b12x_compiler, "_cute_compile_cache_dir")
+        else str(_b12x_compiler._disk_cache_root())
         if hasattr(_b12x_compiler, "_disk_cache_root")
         else os.path.expanduser("~/.cache/b12x")
     )
