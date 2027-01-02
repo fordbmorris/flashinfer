@@ -146,6 +146,7 @@ def _control_snapshot(
     a4_prefill: bool | None = None,
     *,
     a4_prefill_terms_override: int | None = None,
+    a4_prefill_fused_sum_override: bool | None = None,
     w4a16_small_m_occupancy_override: int | None = None,
 ) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
@@ -212,7 +213,9 @@ def _control_snapshot(
                 a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
             ),
             "w4a16_a4_prefill_fused_sum": (
-                a4_prefill_fused_sum_enabled() if a4_enabled else False
+                bool(a4_prefill_fused_sum_override)
+                if a4_enabled and a4_prefill_fused_sum_override is not None
+                else (a4_prefill_fused_sum_enabled() if a4_enabled else False)
             ),
             "w4a16_prefill_fused_sum": prefill_fused_sum_enabled(),
             "w4a16_skip_empty_m_blocks": _impl.os.environ.get(
@@ -2900,8 +2903,15 @@ def plan(
             raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
         if a4_terms_override not in (1, 2):
             raise ValueError("a4_prefill_terms must be 1 or 2")
+    a4_fused_sum_override = invocation.get("a4_prefill_fused_sum")
+    if a4_fused_sum_override is not None and type(a4_fused_sum_override) is not bool:
+        raise TypeError("a4_prefill_fused_sum must be a boolean or None")
     if activation_mode is not None:
-        if invocation.get("a4_prefill") is True or a4_terms_override is not None:
+        if (
+            invocation.get("a4_prefill") is True
+            or a4_terms_override is not None
+            or a4_fused_sum_override is True
+        ):
             raise ValueError(
                 "execution activation_mode cannot be combined with a4_prefill=True"
             )
@@ -2909,6 +2919,7 @@ def plan(
     controls = _control_snapshot(
         experts.plan.activation.a4_prefill,
         a4_prefill_terms_override=a4_terms_override,
+        a4_prefill_fused_sum_override=a4_fused_sum_override,
         w4a16_small_m_occupancy_override=invocation.get("w4a16_small_m_occupancy"),
     )
     if a4_terms_override is not None and (

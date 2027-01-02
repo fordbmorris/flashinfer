@@ -69,6 +69,9 @@ def test_prefill_128x256_pdl_env_gating_and_compile_keys(
 
     for var in (PREFILL_128X256_PDL_ENV, "B12X_SM120_CONSUMER_PDL"):
         monkeypatch.delenv(var, raising=False)
+    # Kernel and launcher constructors resolve the current device implicitly.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
 
     # Opt-in default=False preserves main behavior on SM120 and SM121 when unset.

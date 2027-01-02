@@ -1455,8 +1455,22 @@ class A4PackedPrefillGemm:
         tiles = blocks * Int32(self.n_tiles)
         tile = Int32(bidx)
         while tile < tiles:
-            block = tile // Int32(self.n_tiles)
-            n_tile = tile - block * Int32(self.n_tiles)
+            if cutlass.const_expr(self.fused_topk_sum):
+                # 2D-swizzle fused FC2 scatter-add in 2-N-tile (512-col) stripes:
+                # keeps the active atomic output slice L2-resident (~8 MiB at M=8192)
+                # while halving intermediate_cache2 DRAM traffic vs 1-stripe sweeps.
+                group_tiles = blocks * Int32(2)
+                n_group = tile // group_tiles
+                rem = tile - n_group * group_tiles
+                n_base = n_group * Int32(2)
+                cur_n = Int32(2)
+                if Int32(self.n_tiles) - n_base < cur_n:
+                    cur_n = Int32(self.n_tiles) - n_base
+                block = rem // cur_n
+                n_tile = n_base + (rem - block * cur_n)
+            else:
+                block = tile // Int32(self.n_tiles)
+                n_tile = tile - block * Int32(self.n_tiles)
             expert = block_expert_ids[block].to(Int32)
             if expert >= Int32(0):
                 # Gather rows (token for FC1, route for FC2); live routes form a
@@ -1642,7 +1656,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        7,
+        8,
         int(terms),
         warps,
         swiglu_limit,
@@ -1712,7 +1726,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, phase_key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, phase_key
                 ),
             )
         )
