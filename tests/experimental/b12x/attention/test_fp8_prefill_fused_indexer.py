@@ -6,7 +6,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from b12x import PreparationSession
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer.fp8_prefill_fused import (
@@ -22,7 +21,7 @@ from b12x.attention.dsa_indexer.scratch import (
     B12XIndexerPagedScratchCaps,
     plan_indexer_paged_scratch,
 )
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparationSession, PreparedCall
 from b12x.testing.reference.helpers import require_b12x
 
 
