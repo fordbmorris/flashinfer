@@ -63,7 +63,9 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.quant._device_scope import cuda_device_scope as _cuda_device_scope
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -1370,6 +1372,127 @@ class FusedRouterTopKKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+def _validate_cuda_ordinal(ordinal: object, *, label: str = "FusedRouterTopK") -> int:
+    """Validate an exact non-negative integer CUDA device ordinal."""
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(
+            f"{label} requires a non-negative integer CUDA ordinal, got {ordinal!r}"
+        )
+    return ordinal
+
+
+def _resolve_compile_ordinal(ordinal: object, *, label: str = "FusedRouterTopK") -> int:
+    """Resolve ``ordinal=None`` to the active CUDA device when CUDA is available."""
+    if ordinal is None:
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+        raise ValueError(
+            f"{label} requires a non-negative integer CUDA ordinal when CUDA is unavailable, got None"
+        )
+    return _validate_cuda_ordinal(ordinal, label=label)
+
+
+def _validate_operand_devices(
+    target_device: torch.device,
+    *named_tensors: tuple[str, torch.Tensor | None],
+    label: str = "FusedRouterTopK",
+) -> None:
+    """Verify every non-None operand is a ``torch.Tensor`` residing on ``target_device``."""
+    for name, tensor in named_tensors:
+        if tensor is None:
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if tensor.device != target_device:
+            raise ValueError(
+                f"{label} {name} must reside on {target_device}, got {tensor.device}"
+            )
+
+
+def _validate_raw_cuda_stream_device(
+    raw_stream: int,
+    target_device: torch.device,
+    *,
+    label: str = "FusedRouterTopK",
+) -> None:
+    """Validate that a raw CUDA driver stream handle belongs to ``target_device``."""
+    try:
+        handle = cuda.CUstream(raw_stream)
+    except OverflowError as exc:
+        raise ValueError(f"invalid {label} CUDA stream handle: {raw_stream}") from exc
+    get_ctx_v2 = getattr(cuda, "cuStreamGetCtx_v2", None)
+    if get_ctx_v2 is not None:
+        error, ctx, _green_ctx = get_ctx_v2(handle)
+    else:
+        error, ctx = cuda.cuStreamGetCtx(handle)
+    if error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid {label} CUDA stream handle: {error.name}")
+    if ctx is None or int(ctx) == 0:
+        raise ValueError(f"invalid {label} CUDA stream handle: null CUDA context")
+    (push_error,) = cuda.cuCtxPushCurrent(ctx)
+    if push_error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid {label} CUDA stream handle: {push_error.name}")
+    try:
+        dev_error, stream_device = cuda.cuCtxGetDevice()
+        if dev_error != cuda.CUresult.CUDA_SUCCESS:
+            raise ValueError(f"invalid {label} CUDA stream handle: {dev_error.name}")
+    finally:
+        cuda.cuCtxPopCurrent()
+    expected_index = (
+        torch.cuda.current_device()
+        if target_device.index is None
+        else int(target_device.index)
+    )
+    if int(stream_device) != expected_index:
+        raise ValueError(
+            f"{label} stream device cuda:{int(stream_device)} differs from {target_device}"
+        )
+
+
+def _validate_stream_device(
+    stream: object | None,
+    target_device: torch.device,
+    *,
+    label: str = "FusedRouterTopK",
+) -> None:
+    """Validate ``torch.cuda.Stream``, duck-typed stream wrappers, and raw CUDA stream handles."""
+    if stream is None:
+        return
+    if isinstance(stream, bool):
+        raise TypeError(f"{label} stream cannot be a bool")
+    stream_device = getattr(stream, "device", None)
+    if stream_device is not None:
+        try:
+            parsed = torch.device(stream_device)
+        except (TypeError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"{label} stream has invalid device {stream_device!r}"
+            ) from exc
+        if parsed != target_device:
+            raise ValueError(
+                f"{label} stream must reside on {target_device}, got {parsed}"
+            )
+    if isinstance(stream, torch.cuda.Stream):
+        return
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None:
+        return
+    if raw_stream < 0:
+        raise ValueError(
+            f"{label} stream handle must be non-negative, got {raw_stream}"
+        )
+    if (
+        stream_device is None
+        and target_device.type == "cuda"
+        and raw_stream not in (0, 1, 2)
+        and torch.cuda.is_available()
+        and torch.cuda.is_initialized()
+    ):
+        current = torch.cuda.current_stream(target_device)
+        if raw_stream != int(current.cuda_stream):
+            _validate_raw_cuda_stream_device(raw_stream, target_device, label=label)
+
+
 @program_cache
 def _compile_fused_router_topk_cached(
     ordinal: int,
@@ -1450,7 +1573,7 @@ def _compile_fused_router_topk_cached(
         use_pdl=use_pdl,
         use_dsmem=eff_use_dsmem,
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw_a32 = b12x_compile(
             kernel,
             *_fake_args(32),
@@ -1468,6 +1591,8 @@ def _compile_fused_router_topk_cached(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
+
     def _validate_tensor(
         tensor: torch.Tensor,
         name: str,
@@ -1478,6 +1603,10 @@ def _compile_fused_router_topk_cached(
     ) -> None:
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor")
+        if tensor.device != target_device:
+            raise ValueError(
+                f"FusedRouterTopK {name} must reside on {target_device}, got {tensor.device}"
+            )
         if tensor.dtype not in dtypes:
             raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
         if not tensor.is_contiguous():
@@ -1506,6 +1635,22 @@ def _compile_fused_router_topk_cached(
         routed_scaling_factor: float = 1.0,
         stream=None,
     ) -> None:
+        _validate_operand_devices(
+            target_device,
+            ("x", x),
+            ("weight", weight),
+            ("partials", partials),
+            ("arrive_counter", arrive_counter),
+            ("topk_logits", topk_logits),
+            ("topk_ids", topk_ids),
+            ("topk_weights", topk_weights),
+            ("router_logits", router_logits),
+            ("correction_bias", correction_bias),
+            ("image_correction_bias", image_correction_bias),
+            ("image_mask", image_mask),
+            ("num_valid_tokens", num_valid_tokens),
+        )
+        _validate_stream_device(stream, target_device)
         rows = int(x.shape[0])
         if rows == 0:
             return
@@ -1627,84 +1772,103 @@ def _compile_fused_router_topk_cached(
         else:
             vt_t = arrive_counter
         rl_t = router_logits
-        stream_int = cuda_stream_to_int(stream)
-        cs = cuda_stream_from_int_or_current(stream_int)
-        w_ptr_int = weight.data_ptr()
-        use_a32 = (w_ptr_int & 31) == 0
-        run_compiled(
-            raw_a32 if use_a32 else raw_a16,
-            (
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        with _cuda_device_scope(
+            target_device,
+            x,
+            weight,
+            partials,
+            arrive_counter,
+            rl_t,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            correction_bias,
+            image_correction_bias,
+            image_mask,
+            num_valid_tokens,
+        ):
+            stream_int = cuda_stream_to_int(stream)
+            cs = cuda_stream_from_int_or_current(stream_int, target_device)
+            w_ptr_int = weight.data_ptr()
+            use_a32 = (w_ptr_int & 31) == 0
+            run_compiled(
+                raw_a32 if use_a32 else raw_a16,
+                (
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        w_ptr_int,
+                        cute.AddressSpace.gmem,
+                        assumed_align=32 if use_a32 else 16,
+                    ),
+                    make_ptr(
+                        Float32,
+                        partials.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Int32,
+                        arrive_counter.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Float32,
+                        rl_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=logits_align,
+                    ),
+                    make_ptr(
+                        Float32,
+                        topk_logits.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Int32,
+                        topk_ids.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Float32,
+                        topk_weights.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        bias_cute_dt,
+                        cb_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        bias_cute_dt,
+                        ib_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Uint8, im_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
+                    ),
+                    make_ptr(
+                        Int32, vt_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    Float32(float(routed_scaling_factor)),
+                    Int32(rows),
+                    cs,
                 ),
-                make_ptr(
-                    BFloat16,
-                    w_ptr_int,
-                    cute.AddressSpace.gmem,
-                    assumed_align=32 if use_a32 else 16,
-                ),
-                make_ptr(
-                    Float32,
-                    partials.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Int32,
-                    arrive_counter.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
-                    rl_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=logits_align,
-                ),
-                make_ptr(
-                    Float32,
-                    topk_logits.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                make_ptr(
-                    Float32,
-                    topk_weights.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    bias_cute_dt,
-                    cb_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    bias_cute_dt,
-                    ib_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Uint8, im_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
-                ),
-                make_ptr(
-                    Int32, vt_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                Float32(float(routed_scaling_factor)),
-                Int32(rows),
-                cs,
-            ),
-        )
+            )
 
     run.split_k = eff_split_k
     run.warps = kernel.warps
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
     run.use_dsmem = eff_use_dsmem
+    run._target_device = target_device
     return attach_programs(run, raw_a32, raw_a16)
 
 
@@ -1751,6 +1915,7 @@ def compile_fused_router_topk(
     use_dsmem: bool | None = None,
 ):
     """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
+    ordinal = _resolve_compile_ordinal(ordinal)
     hidden = int(hidden)
     experts = int(experts)
     top_k = int(top_k)
@@ -1905,6 +2070,7 @@ def _prepared_dsmem_context_key(
     config_payload,
     ordinal: int,
 ):
+    ordinal = _validate_cuda_ordinal(ordinal)
     if not config_payload.get("use_dsmem", False):
         return ()
     disabled = _dsmem_env_disabled()
@@ -1954,6 +2120,7 @@ def _compile_prepared_fused_router_topk(
     ordinal: int,
 ):
     """Compile a concrete ``FusedRouterTopKConfig`` for ``PreparationSession``."""
+    ordinal = _validate_cuda_ordinal(ordinal)
     query = FusedRouterTopKQuery(**dict(query_payload))
     config = FusedRouterTopKConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
@@ -2054,7 +2221,42 @@ class PreparedFusedRouterTopK:
             raise ValueError(
                 f"FusedRouterTopK prepared for max_rows={self.query.max_rows}, got {int(x.shape[0])}"
             )
-        self.runner(
+        if getattr(self.runner, "_target_device", None) == self.device:
+            self.runner(
+                x,
+                weight,
+                partials,
+                arrive_counter,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                router_logits=router_logits,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+                stream=stream,
+            )
+            return
+        _validate_operand_devices(
+            self.device,
+            ("x", x),
+            ("weight", weight),
+            ("partials", partials),
+            ("arrive_counter", arrive_counter),
+            ("topk_logits", topk_logits),
+            ("topk_ids", topk_ids),
+            ("topk_weights", topk_weights),
+            ("router_logits", router_logits),
+            ("correction_bias", correction_bias),
+            ("image_correction_bias", image_correction_bias),
+            ("image_mask", image_mask),
+            ("num_valid_tokens", num_valid_tokens),
+        )
+        _validate_stream_device(stream, self.device)
+        with _cuda_device_scope(
+            self.device,
             x,
             weight,
             partials,
@@ -2062,14 +2264,28 @@ class PreparedFusedRouterTopK:
             topk_logits,
             topk_ids,
             topk_weights,
-            router_logits=router_logits,
-            correction_bias=correction_bias,
-            image_correction_bias=image_correction_bias,
-            image_mask=image_mask,
-            num_valid_tokens=num_valid_tokens,
-            routed_scaling_factor=routed_scaling_factor,
-            stream=stream,
-        )
+            router_logits,
+            correction_bias,
+            image_correction_bias,
+            image_mask,
+            num_valid_tokens,
+        ):
+            self.runner(
+                x,
+                weight,
+                partials,
+                arrive_counter,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                router_logits=router_logits,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+                stream=stream,
+            )
 
     def prepare_call(
         self,
@@ -2224,13 +2440,16 @@ def _fused_router_benchmark_call(state: PreparedFusedRouterTopK) -> PreparedCall
         b = live[0]
         assert isinstance(b, _BenchmarkFixtures)
         t = b.tensors
-        t["x"].copy_(t["x_seed"])
+        with _cuda_device_scope(device, t["x"], t["x_seed"]):
+            t["x"].copy_(t["x_seed"])
 
     def _restore() -> None:
         if live:
             b = live[0]
             if isinstance(b, _BenchmarkFixtures):
-                b.tensors["arrive_counter"].zero_()
+                counter = b.tensors["arrive_counter"]
+                with _cuda_device_scope(device, counter):
+                    counter.zero_()
 
     def _close() -> None:
         live.clear()
@@ -2286,34 +2505,36 @@ def plan_fused_router_topk(
         )
 
     def materialize(selection, device):
-        programs = _compile_prepared_fused_router_topk(
-            _compile_query_payload(query, selection.config),
-            FrozenMapping(TUNING.encode_config(selection.config)),
-            device.ordinal,
-        )
-        load_programs(programs)
-        launcher = programs["router"]
-        if selection.config.use_dsmem:
-            n_blocks = (query.experts + 15) // 16
-            if not validate_launcher_dsmem_cluster(
-                launcher,
-                grid_x=n_blocks,
-                cluster_size=selection.config.split_k,
-                threads_per_block=selection.config.warps * _LANES,
-                dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(
-                    selection.config.warps, query.max_rows
-                ),
-                require_single_wave=False,
-                ordinal=device.ordinal,
-            ):
-                raise CandidateResourceIneligibleError(
-                    f"Compiled FusedRouterTopKKernel cannot launch cluster_size={selection.config.split_k} on device {device.ordinal}"
-                )
+        ordinal = _validate_cuda_ordinal(None if device is None else device.ordinal)
+        with cuda_device_context(ordinal):
+            programs = _compile_prepared_fused_router_topk(
+                _compile_query_payload(query, selection.config),
+                FrozenMapping(TUNING.encode_config(selection.config)),
+                ordinal,
+            )
+            load_programs(programs)
+            launcher = programs["router"]
+            if selection.config.use_dsmem:
+                n_blocks = (query.experts + 15) // 16
+                if not validate_launcher_dsmem_cluster(
+                    launcher,
+                    grid_x=n_blocks,
+                    cluster_size=selection.config.split_k,
+                    threads_per_block=selection.config.warps * _LANES,
+                    dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(
+                        selection.config.warps, query.max_rows
+                    ),
+                    require_single_wave=False,
+                    ordinal=ordinal,
+                ):
+                    raise CandidateResourceIneligibleError(
+                        f"Compiled FusedRouterTopKKernel cannot launch cluster_size={selection.config.split_k} on device {ordinal}"
+                    )
         return attach_programs(
             PreparedFusedRouterTopK(
                 query=query,
                 config=selection.config,
-                device=torch.device("cuda", device.ordinal),
+                device=torch.device("cuda", ordinal),
                 runner=launcher,
             ),
             programs,
