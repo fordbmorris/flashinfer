@@ -1316,7 +1316,8 @@ def test_mxfp8_tc_gemv_extended_rows_and_tile_n32_accuracy(m):
 def test_mxfp8_tc_gemv_sm120_default_and_strided_tile_n32_accuracy():
     require_b12x()
     torch.manual_seed(4096)
-    # Contiguous M=32, N=2112, K=5120 uses default SM120 tile_n=32 TC-GEMV.
+    # Contiguous M=32, N=2112, K=5120 uses default SM120 tile_n=32 TC-GEMV,
+    # whereas SM121 default_config selects quantized MXFP8 activations.
     source = torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) * 0.125
     weight, decoded, _ = make_weight("mxfp8", 2112, 5120)
     out = torch.full((32, 2112), float("nan"), device="cuda", dtype=torch.bfloat16)
@@ -1325,15 +1326,64 @@ def test_mxfp8_tc_gemv_sm120_default_and_strided_tile_n32_accuracy():
     )
     with prepared_execution(
         source, weight, activation_mode="auto", out=out, workspace=workspace
-    ) as (query, plan):
+    ) as (_, plan):
         dev = detect_device(source.device).identity
-        cfg = _preparation.TUNING.default_config(query, dev)
+        cfg = plan.selection.config
         if dev.compute_capability == (12, 0):
             assert cfg.a16_backend == "tc_gemv" and cfg.tile_n == 32
         actual = blockscaled.mm(source, weight, out=out, workspace=workspace, plan=plan)
         assert actual.data_ptr() == out.data_ptr()
         assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
-        assert_close(actual, source.float() @ decoded.T)
+        if cfg.mode == "quantized":
+            from b12x.gemm._shared.wo_mxfp8 import (
+                dequantize_mxfp8_rows_torch,
+                quantize_mxfp8_rows_torch,
+            )
+
+            quantized = quantize_mxfp8_rows_torch(source)
+            expected = (
+                dequantize_mxfp8_rows_torch(
+                    quantized.values, quantized.scale_rows
+                ).float()
+                @ decoded.T
+            )
+        else:
+            expected = source.float() @ decoded.T
+        assert_close(actual, expected)
+
+    # Also verify contiguous M=32, N=2112, K=5120 explicit tile_n=32 TC-GEMV when
+    # auto selected a non-A16 mode (e.g., SM121 default quantized mode).
+    if cfg.mode != "a16":
+        cfg_c = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=32,
+            tile_k=64,
+            split_k=1,
+            mma_warps=4,
+            a16_backend="tc_gemv",
+        )
+        out_c = torch.full(
+            (32, 2112), float("nan"), device="cuda", dtype=torch.bfloat16
+        )
+        ws_c = make_workspace(
+            source, weight, activation_mode="a16", out=out_c, config=cfg_c
+        )
+        assert ws_c.numel() == 0
+        with prepared_execution(
+            source,
+            weight,
+            activation_mode="a16",
+            out=out_c,
+            workspace=ws_c,
+            config=cfg_c,
+        ) as (_, plan_c):
+            actual_c = blockscaled.mm(
+                source, weight, out=out_c, workspace=ws_c, plan=plan_c
+            )
+            assert actual_c.data_ptr() == out_c.data_ptr()
+            assert torch.isfinite(actual_c).all() and torch.count_nonzero(actual_c)
+            assert_close(actual_c, source.float() @ decoded.T)
 
     # Strided M=32, N=512, K=2048 with explicit tile_n=32 TC-GEMV.
     backing = torch.randn(32, 2560, device="cuda", dtype=torch.bfloat16) * 0.125
