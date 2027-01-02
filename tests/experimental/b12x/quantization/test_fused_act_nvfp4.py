@@ -1424,6 +1424,7 @@ def test_program_cache_registered_lock_attach_and_eviction_cpu(
         mod._KERNEL_CACHE[sentinel_key] = bundle
     monkeypatch.setattr(program_cache, "_CACHES", weakref.WeakSet())
     monkeypatch.setattr(program_cache, "_MAPPING_CACHES", scoped_entries)
+    monkeypatch.setattr(program_cache, "evict_unretained_triton", lambda _keep: 0)
     try:
         snap = program_cache_snapshot()
         assert id(mod._EXEC_CACHE) in snap
