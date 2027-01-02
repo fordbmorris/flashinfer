@@ -2335,6 +2335,23 @@ def _resolve_schedule_prefill_config(
     )
 
 
+_NOOP_CONTEXT = nullcontext()
+
+
+def _is_same_active_cuda_device(device: torch.device) -> bool:
+    """Return True when ``device`` is already the initialized active CUDA device."""
+    if device.type != "cuda":
+        return False
+    device_index = device.index
+    if (
+        device_index is None
+        or torch.compiler.is_compiling()
+        or not torch.cuda.is_initialized()
+    ):
+        return False
+    return int(torch.cuda.current_device()) == device_index
+
+
 def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
     if torch.compiler.is_compiling():
         return True
@@ -2345,11 +2362,19 @@ def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
     return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
 
 
+def _cuda_device_scope_for_non_active(
+    device: torch.device, *tensors: torch.Tensor | None
+):
+    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
+        return _NOOP_CONTEXT
+    return cuda_device_context(device)
+
+
 def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
     """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
-    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
-        return nullcontext()
-    return cuda_device_context(device)
+    if device.type != "cuda" or _is_same_active_cuda_device(device):
+        return _NOOP_CONTEXT
+    return _cuda_device_scope_for_non_active(device, *tensors)
 
 
 def _compile(
@@ -2824,6 +2849,59 @@ def _record_stream_if_needed(
     record_stream_tensors(tensors, int(stream), device=device)
 
 
+def _launch_prepared_on_active_device(
+    a: torch.Tensor,
+    b_values: torch.Tensor,
+    b_scales: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    launch: _Mxfp8Launch,
+    stream: Optional[int] = None,
+) -> None:
+    if stream is not None:
+        _record_stream_if_needed((a, b_values, b_scales, out), a.device, int(stream))
+    stream_int = (
+        int(stream)
+        if stream is not None
+        else torch.cuda.current_stream(a.device).cuda_stream
+    )
+    launch.compiled(
+        make_ptr(
+            cutlass.BFloat16,
+            a.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Uint8,
+            b_values.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Uint8,
+            b_scales.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.BFloat16,
+            out.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        Int64(int(a.stride(0))),
+        Int64(int(a.stride(1))),
+        Int64(int(b_values.stride(0))),
+        Int64(int(b_values.stride(1))),
+        Int64(int(b_scales.stride(0))),
+        Int64(int(b_scales.stride(1))),
+        Int64(int(out.stride(0))),
+        Int64(int(out.stride(1))),
+        cuda.CUstream(stream_int),
+    )
+
+
 def _launch_prepared(
     a: torch.Tensor,
     b_values: torch.Tensor,
@@ -2835,50 +2913,14 @@ def _launch_prepared(
 ) -> None:
     """Launch an already selected and compiled BMM specialization."""
 
-    with _cuda_device_scope(a.device, a, b_values, b_scales, out):
-        if stream is not None:
-            _record_stream_if_needed(
-                (a, b_values, b_scales, out), a.device, int(stream)
-            )
-        stream_int = (
-            int(stream)
-            if stream is not None
-            else torch.cuda.current_stream(a.device).cuda_stream
+    if _is_same_active_cuda_device(a.device):
+        _launch_prepared_on_active_device(
+            a, b_values, b_scales, out, launch=launch, stream=stream
         )
-        launch.compiled(
-            make_ptr(
-                cutlass.BFloat16,
-                a.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                b_values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                b_scales.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                out.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            Int64(int(a.stride(0))),
-            Int64(int(a.stride(1))),
-            Int64(int(b_values.stride(0))),
-            Int64(int(b_values.stride(1))),
-            Int64(int(b_scales.stride(0))),
-            Int64(int(b_scales.stride(1))),
-            Int64(int(out.stride(0))),
-            Int64(int(out.stride(1))),
-            cuda.CUstream(stream_int),
+        return
+    with _cuda_device_scope_for_non_active(a.device, a, b_values, b_scales, out):
+        _launch_prepared_on_active_device(
+            a, b_values, b_scales, out, launch=launch, stream=stream
         )
 
 
@@ -3075,6 +3117,79 @@ def _run_mla_query_projection(
     )
 
 
+def _launch_mla_query_prepared_on_active_device(
+    a: torch.Tensor,
+    b_values: torch.Tensor,
+    b_scales: torch.Tensor,
+    q_pe: torch.Tensor,
+    q_scale: Optional[torch.Tensor],
+    out: torch.Tensor,
+    *,
+    launch: _Mxfp8Launch,
+    output_fp8: bool,
+    stream: Optional[int] = None,
+) -> None:
+    if stream is not None:
+        _record_stream_if_needed(
+            (a, b_values, b_scales, q_pe, out, q_scale), a.device, int(stream)
+        )
+    stream_int = (
+        int(stream)
+        if stream is not None
+        else torch.cuda.current_stream(a.device).cuda_stream
+    )
+    output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
+    launch.compiled(
+        make_ptr(
+            cutlass.BFloat16,
+            a.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Uint8,
+            b_values.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Uint8,
+            b_scales.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.BFloat16,
+            q_pe.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.Float32,
+            q_scale.data_ptr() if q_scale is not None else out.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            output_dtype,
+            out.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=2 if output_fp8 else 4,
+        ),
+        Int64(int(a.stride(0))),
+        Int64(int(a.stride(1))),
+        Int64(int(b_values.stride(0))),
+        Int64(int(b_values.stride(1))),
+        Int64(int(b_scales.stride(0))),
+        Int64(int(b_scales.stride(1))),
+        Int64(int(q_pe.stride(0))),
+        Int64(int(q_pe.stride(1))),
+        Int64(int(out.stride(0))),
+        Int64(int(out.stride(1))),
+        cuda.CUstream(stream_int),
+    )
+
+
 def _launch_mla_query_prepared(
     a: torch.Tensor,
     b_values: torch.Tensor,
@@ -3089,65 +3204,32 @@ def _launch_mla_query_prepared(
 ) -> None:
     """Launch an already selected fused MLA query specialization."""
 
-    with _cuda_device_scope(a.device, a, b_values, b_scales, q_pe, q_scale, out):
-        if stream is not None:
-            _record_stream_if_needed(
-                (a, b_values, b_scales, q_pe, out, q_scale), a.device, int(stream)
-            )
-        stream_int = (
-            int(stream)
-            if stream is not None
-            else torch.cuda.current_stream(a.device).cuda_stream
+    if _is_same_active_cuda_device(a.device):
+        _launch_mla_query_prepared_on_active_device(
+            a,
+            b_values,
+            b_scales,
+            q_pe,
+            q_scale,
+            out,
+            launch=launch,
+            output_fp8=output_fp8,
+            stream=stream,
         )
-        output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
-        launch.compiled(
-            make_ptr(
-                cutlass.BFloat16,
-                a.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                b_values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                b_scales.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                q_pe.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.Float32,
-                q_scale.data_ptr() if q_scale is not None else out.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                output_dtype,
-                out.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=2 if output_fp8 else 4,
-            ),
-            Int64(int(a.stride(0))),
-            Int64(int(a.stride(1))),
-            Int64(int(b_values.stride(0))),
-            Int64(int(b_values.stride(1))),
-            Int64(int(b_scales.stride(0))),
-            Int64(int(b_scales.stride(1))),
-            Int64(int(q_pe.stride(0))),
-            Int64(int(q_pe.stride(1))),
-            Int64(int(out.stride(0))),
-            Int64(int(out.stride(1))),
-            cuda.CUstream(stream_int),
+        return
+    with _cuda_device_scope_for_non_active(
+        a.device, a, b_values, b_scales, q_pe, q_scale, out
+    ):
+        _launch_mla_query_prepared_on_active_device(
+            a,
+            b_values,
+            b_scales,
+            q_pe,
+            q_scale,
+            out,
+            launch=launch,
+            output_fp8=output_fp8,
+            stream=stream,
         )
 
 
