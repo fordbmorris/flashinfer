@@ -26,7 +26,11 @@ from b12x._lib.quant.mxfp8_rows import (
     swiglu_mxfp8_rows_quant_launch_options,
 )
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.utils.device import cuda_stream_to_int, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    cuda_stream_to_int,
+    get_active_sm_count,
+)
 from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 from b12x.preparation import (
@@ -41,6 +45,13 @@ from b12x.preparation import (
 from b12x.preparation.types import custom_plan, require_prepared
 
 from ._a16 import _stream_context as _cuda_stream_context
+from ._device_scope import (
+    cuda_device_scope,
+    resolve_epilogue_device_ordinal,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+    validate_operand_devices,
+)
 from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
 
 SUPPORTS_DENSE_RESIDUAL_EPILOGUE = True
@@ -103,6 +114,8 @@ def _validate_quantized_epilogue_inputs(
         or workspace.numel() < state.required_workspace
         or _tensors_overlap(workspace, source)
     ):
+        return False
+    if any(operand.device != source.device for operand in live_operands):
         return False
     return not any(_tensors_overlap(workspace, operand) for operand in live_operands)
 
@@ -177,8 +190,9 @@ def _compile_dense_gemm_from_lowering(
     rope_split: bool = False,
     rope_inverse: bool = False,
 ):
+    ordinal = validate_cuda_ordinal(device_ordinal, label="blockscaled dense epilogue")
     extra_kwargs = {"has_residual": True} if has_residual else {}
-    with torch.cuda.device(device_ordinal):
+    with cuda_device_context(ordinal):
         runner = _get_compiled_dense_gemm(
             n=lowering.n,
             k=lowering.k,
@@ -216,10 +230,10 @@ def _compile_dense_gemm_from_lowering(
             rope_dim=int(rope_dim),
             rope_split=bool(rope_split),
             rope_inverse=bool(rope_inverse),
-            device_ordinal=device_ordinal,
+            device_ordinal=ordinal,
             **extra_kwargs,
         )
-    load_programs(runner)
+        load_programs(runner)
     return runner
 
 
@@ -272,16 +286,20 @@ def prepare_dense_rope(
         or lowering.n % head_dim != 0
     ):
         return None
-    runner = _compile_dense_gemm_from_lowering(
-        lowering,
-        int(device.index or 0),
-        rope_head_dim=head_dim,
-        rope_dim=rope_dim,
-        rope_split=rope_split,
-        rope_inverse=rope_inverse,
+    resolved_device, ordinal = resolve_epilogue_device_ordinal(
+        device, label="dense RoPE epilogue"
     )
-    if alpha_one is None:
-        alpha_one = _cached_alpha_one(device)
+    with cuda_device_context(resolved_device):
+        runner = _compile_dense_gemm_from_lowering(
+            lowering,
+            ordinal,
+            rope_head_dim=head_dim,
+            rope_dim=rope_dim,
+            rope_split=rope_split,
+            rope_inverse=rope_inverse,
+        )
+        if alpha_one is None:
+            alpha_one = _cached_alpha_one(resolved_device)
     return DenseRopeRunner(
         runner=runner,
         alpha_one=alpha_one,
@@ -306,6 +324,21 @@ def run_encoded_dense_rope(
     stream=None,
 ) -> bool:
     """Launch a fused Q-RoPE MXFP8 DenseGemm over pre-encoded MXFP8 row bases."""
+    target_device = rope_runner.alpha_one.device
+    if target_device.type != "cuda":
+        raise ValueError(
+            f"run_encoded_dense_rope requires a CUDA runner device, got {target_device}"
+        )
+    validate_operand_devices(
+        target_device,
+        ("values_base", values_base),
+        ("mma_base", mma_base),
+        ("weight_values", weight_values),
+        ("weight_mma_base", weight_mma_base),
+        ("output", output),
+        ("angles", angles),
+        label="run_encoded_dense_rope",
+    )
     rows, k = int(values_base.shape[0]), int(values_base.shape[1])
     n = int(weight_values.shape[0])
     if (
@@ -317,16 +350,29 @@ def run_encoded_dense_rope(
         return False
     sfa = _scale_mma_view_from_physical(mma_base)
     sfb = _scale_mma_view_from_physical(weight_mma_base)
-    rope_runner.runner(
-        a_tensor_gpu=values_base.view(rows, k, 1),
-        b_tensor_gpu=weight_values.view(n, k, 1),
-        sfa_tensor_gpu=sfa,
-        sfb_tensor_gpu=sfb,
-        c_tensor_gpu=output.view(rows, n, 1),
-        alpha_tensor_gpu=rope_runner.alpha_one,
-        stream_int=_stream_to_int(stream),
-        rope_cos_sin_gpu=angles,
-    )
+    stream_int = _stream_to_int(stream)
+    with (
+        cuda_device_scope(
+            target_device,
+            values_base,
+            mma_base,
+            weight_values,
+            weight_mma_base,
+            output,
+            angles,
+        ),
+        _cuda_stream_context(stream, target_device),
+    ):
+        rope_runner.runner(
+            a_tensor_gpu=values_base.view(rows, k, 1),
+            b_tensor_gpu=weight_values.view(n, k, 1),
+            sfa_tensor_gpu=sfa,
+            sfb_tensor_gpu=sfb,
+            c_tensor_gpu=output.view(rows, n, 1),
+            alpha_tensor_gpu=rope_runner.alpha_one,
+            stream_int=stream_int,
+            rope_cos_sin_gpu=angles,
+        )
     return True
 
 
@@ -354,6 +400,8 @@ def run_quantized_dense_rope(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
+    if rope_runner.alpha_one.device != source.device:
+        return False
     if not _validate_quantized_epilogue_inputs(
         state, source, workspace, weight_values, weight_scales, output, angles
     ):
@@ -427,13 +475,17 @@ def prepare_dense_residual(plan: Plan) -> DenseResidualRunner | None:
         or lowering.mma_tiler_mn == (128, 256)
     ):
         return None
-    runner = _compile_dense_gemm_from_lowering(
-        lowering,
-        int(device.index or 0),
-        has_residual=True,
+    resolved_device, ordinal = resolve_epilogue_device_ordinal(
+        device, label="dense residual epilogue"
     )
-    if alpha_one is None:
-        alpha_one = _cached_alpha_one(device)
+    with cuda_device_context(resolved_device):
+        runner = _compile_dense_gemm_from_lowering(
+            lowering,
+            ordinal,
+            has_residual=True,
+        )
+        if alpha_one is None:
+            alpha_one = _cached_alpha_one(resolved_device)
     return DenseResidualRunner(
         runner=runner,
         alpha_one=alpha_one,
@@ -467,6 +519,8 @@ def run_quantized_dense_residual(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
+    if residual_runner.alpha_one.device != source.device:
+        return False
     if not _validate_quantized_epilogue_inputs(
         state, source, workspace, weight_values, weight_scales, output, residual
     ):
@@ -519,6 +573,7 @@ class TcGemvRopeRunner:
     head_dim: int
     rope_dim: int
     tc_flags_bytes: int = 0
+    device: torch.device | None = None
 
 
 def prepare_tc_gemv_rope(
@@ -563,24 +618,27 @@ def prepare_tc_gemv_rope(
         resolved_rhs_prefetch = query_rhs
     else:
         resolved_rhs_prefetch = rhs_prefetch_ready
-    device = state.device
-    if flags is not None and flags.device != device:
-        raise ValueError("packed flags must reside on the prepared device")
-    runner = compile_mxfp8_tc_gemv_rope(
-        int(device.index or 0),
-        query.out_features,
-        query.in_features,
-        query.padded_in_features,
-        query.num_tokens,
-        config.split_k,
-        config.mma_warps or 8,
-        config.tile_n or 16,
-        head_dim=head_dim,
-        rope_dim=rope_dim,
-        rhs_prefetch_ready=resolved_rhs_prefetch,
-        use_dsmem=config.tc_gemv_dsmem,
+    resolved_device, ordinal = resolve_epilogue_device_ordinal(
+        state.device, label="TC-GEMV RoPE epilogue"
     )
-    load_programs(runner)
+    if flags is not None and flags.device != resolved_device:
+        raise ValueError("packed flags must reside on the prepared device")
+    with cuda_device_context(resolved_device):
+        runner = compile_mxfp8_tc_gemv_rope(
+            ordinal,
+            query.out_features,
+            query.in_features,
+            query.padded_in_features,
+            query.num_tokens,
+            config.split_k,
+            config.mma_warps or 8,
+            config.tile_n or 16,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            rhs_prefetch_ready=resolved_rhs_prefetch,
+            use_dsmem=config.tc_gemv_dsmem,
+        )
+        load_programs(runner)
     tc_flags = None
     tc_flags_bytes = 0
     if config.split_k > 1 and not getattr(runner, "use_dsmem", False):
@@ -617,6 +675,7 @@ def prepare_tc_gemv_rope(
         head_dim=head_dim,
         rope_dim=rope_dim,
         tc_flags_bytes=tc_flags_bytes,
+        device=resolved_device,
     )
 
 
@@ -633,16 +692,46 @@ def run_tc_gemv_rope(
     stream=None,
 ) -> None:
     """Launch a fused-RoPE MXFP8 A16 TC-GEMV runner."""
-    tc_runner.runner(
-        source,
-        values,
-        scales,
-        output,
-        angles,
-        workspace if workspace is not None and workspace.numel() > 0 else None,
-        tc_runner.tc_flags if flags is None else flags,
-        _stream_to_int(stream),
+    resolved_workspace = (
+        workspace if workspace is not None and workspace.numel() > 0 else None
     )
+    resolved_flags = tc_runner.tc_flags if flags is None else flags
+    target_device = source.device if tc_runner.device is None else tc_runner.device
+    if tc_runner.device is not None:
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scales", scales),
+            ("output", output),
+            ("angles", angles),
+            ("workspace", resolved_workspace),
+            ("flags", resolved_flags),
+            label="TC-GEMV RoPE epilogue",
+        )
+    with (
+        cuda_device_scope(
+            target_device,
+            source,
+            values,
+            scales,
+            output,
+            angles,
+            resolved_workspace,
+            resolved_flags,
+        ),
+        _cuda_stream_context(stream, target_device),
+    ):
+        tc_runner.runner(
+            source,
+            values,
+            scales,
+            output,
+            angles,
+            resolved_workspace,
+            resolved_flags,
+            _stream_to_int(stream),
+        )
 
 
 _SWIGLU_DOWN_TACTIC_SPECS: dict[str, tuple[tuple[int, int], int]] = {
@@ -1034,6 +1123,19 @@ class SwiGLUDownState:
     ) -> None:
         if not output.is_contiguous():
             raise ValueError("SwiGLUDownState.run requires a contiguous output tensor")
+        validate_operand_devices(
+            self.device,
+            ("gate_up", gate_up),
+            ("values", values),
+            ("scale_rows", scale_rows),
+            ("scale_mma", scale_mma),
+            ("weight_values", weight_values),
+            ("weight_mma_base", weight_mma_base),
+            ("output", output),
+            ("residual", residual),
+            ("streamk_workspace", streamk_workspace),
+            label="SwiGLUDownState.run",
+        )
         rows = int(gate_up.shape[0])
         k = self.query.padded_k
         n = self.query.out_features
@@ -1084,7 +1186,21 @@ class SwiGLUDownState:
             if (self.uses_128x256 and streamk_workspace is not None)
             else {}
         )
-        with _cuda_stream_context(stream, gate_up.device):
+        with (
+            cuda_device_scope(
+                self.device,
+                gate_up,
+                values,
+                scale_rows,
+                scale_mma,
+                weight_values,
+                weight_mma_base,
+                output,
+                residual,
+                streamk_workspace,
+            ),
+            _cuda_stream_context(stream, self.device),
+        ):
             self.swiglu_quant(
                 gate_up,
                 values,
@@ -1135,7 +1251,8 @@ def _swiglu_down_pdl_context_key(
     tactic: str = "cutedsl",
 ) -> tuple[bool]:
     del query_payload, sm_count, tactic
-    return (prefill_128x256_pdl_enabled(int(device_ordinal)),)
+    ordinal = validate_cuda_ordinal(device_ordinal, label="SwiGLUDown")
+    return (prefill_128x256_pdl_enabled(ordinal),)
 
 
 @program_cache(scope="preparation", context_key=_swiglu_down_pdl_context_key)
@@ -1149,7 +1266,7 @@ def compile_swiglu_down(
     import cutlass
 
     query = SwiGLUDownQuery(**dict(query_payload))
-    ordinal = int(device_ordinal)
+    ordinal = validate_cuda_ordinal(device_ordinal, label="SwiGLUDown")
     sm_count = int(sm_count)
     l2_cache_bytes = get_l2_cache_size(ordinal)
     default_plan, tile_k, policy = _resolve_swiglu_down_policy(
@@ -1167,7 +1284,7 @@ def compile_swiglu_down(
         )
     subgroup_width, threads = swiglu_mxfp8_rows_quant_launch_options(query.rows)
     limit = float(query.limit) if query.limit_finite else float("inf")
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         swiglu_quant = _get_compiled_swiglu_mxfp8_rows_quant(
             query.width,
             query.padded_k,
@@ -1261,6 +1378,7 @@ def plan_swiglu_down(
     scratch_bytes: int = 0,
 ) -> Plan:
     """Declare a first-class PreparationSession plan for fused SwiGLU+MXFP8 down GEMM."""
+    plan_device, _ = resolve_epilogue_device_ordinal(device, label="SwiGLUDown plan")
     payload = SWIGLU_DOWN_CONTRACT.encode_query(query)
 
     def compile_jobs(config, detected_device):
@@ -1276,23 +1394,27 @@ def plan_swiglu_down(
         )
 
     def materialize(selection, detected_device):
-        ordinal = int(detected_device.ordinal)
+        ordinal = validate_materialize_ordinal(
+            None if detected_device is None else detected_device.ordinal,
+            plan_device=plan_device,
+            label="SwiGLUDown",
+        )
         sm_count = int(detected_device.identity.sm_count)
         tactic = "cutedsl" if selection.config is None else selection.config.backend
-        programs = compile_swiglu_down(payload, ordinal, sm_count, tactic)
-        swiglu_quant = programs["swiglu_quant"]
-        dense = programs["dense"]
-        dense_residual = programs.get("dense_residual")
-        uses_128x256 = _swiglu_down_uses_128x256(
-            query.rows, query.out_features, query.padded_k, sm_count, tactic
-        )
         cuda_device = torch.device("cuda", ordinal)
-        with torch.cuda.device(ordinal):
+        with cuda_device_context(ordinal):
+            programs = compile_swiglu_down(payload, ordinal, sm_count, tactic)
+            swiglu_quant = programs["swiglu_quant"]
+            dense = programs["dense"]
+            dense_residual = programs.get("dense_residual")
+            uses_128x256 = _swiglu_down_uses_128x256(
+                query.rows, query.out_features, query.padded_k, sm_count, tactic
+            )
             alpha_one = _cached_alpha_one(cuda_device)
-        load_programs(swiglu_quant)
-        load_programs(dense)
-        if dense_residual is not None:
-            load_programs(dense_residual)
+            load_programs(swiglu_quant)
+            load_programs(dense)
+            if dense_residual is not None:
+                load_programs(dense_residual)
         state = SwiGLUDownState(
             query=query,
             device=cuda_device,
@@ -1343,7 +1465,7 @@ def plan_swiglu_down(
     return custom_plan(
         contract=SWIGLU_DOWN_CONTRACT,
         query=query,
-        device=device,
+        device=plan_device,
         compile_jobs=compile_jobs,
         memory_requirements=memory_requirements,
         materialize=materialize,
@@ -1365,10 +1487,19 @@ def run_swiglu_down(
     streamk_workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute a prepared fused SwiGLU+MXFP8 down plan."""
+    plan_device = getattr(plan, "_device", getattr(plan, "device", None))
+    expected_device = (
+        gate_up.device
+        if (
+            gate_up.device.type == "cuda"
+            or (plan_device is not None and torch.device(plan_device).type == "cuda")
+        )
+        else None
+    )
     state = require_prepared(
         plan,
         SWIGLU_DOWN_COMPONENT,
-        gate_up.device if gate_up.device.type == "cuda" else None,
+        expected_device,
     )
     if stream is None and gate_up.device.type == "cuda":
         stream = torch.cuda.current_stream(gate_up.device)

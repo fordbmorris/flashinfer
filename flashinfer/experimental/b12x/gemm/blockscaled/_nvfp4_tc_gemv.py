@@ -67,11 +67,17 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     zero_u32_async,
 )
 from b12x._lib.utils.pointers import make_ptr
+from ._device_scope import (
+    cuda_device_scope,
+    validate_cuda_ordinal,
+    validate_operand_devices,
+)
 from ._mxfp8_tc_gemv import _store_tile_f32_to_bf16_vec128
 
 NVFP4_TC_GEMV_DEFAULT_MAX_ROWS = 80
@@ -3528,7 +3534,7 @@ def _compile_nvfp4_tc_gemv_cached(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             kernel,
             *fake,
@@ -3540,6 +3546,7 @@ def _compile_nvfp4_tc_gemv_cached(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
     partials_bytes = nvfp4_tc_gemv_partials_bytes(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
@@ -3550,106 +3557,131 @@ def _compile_nvfp4_tc_gemv_cached(
     is_mxfp4 = recipe == "mxfp4"
 
     def run(source, values, scale_bytes, global_scale, output, scratch, flags, stream):
-        if flags is not None and flags.device != source.device:
-            raise ValueError(
-                f"split_k > 1 flags must reside on {source.device}, got {flags.device}"
-            )
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scale_bytes", scale_bytes),
+            ("global_scale", global_scale),
+            ("output", output),
+            ("scratch", scratch),
+            ("flags", flags),
+            label="NVFP4 TC-GEMV",
+        )
         if source.shape[0] == 0:
             return
-        cu_stream = cuda_stream_from_int_or_current(stream)
         if not is_mxfp4 and global_scale is None:
             raise ValueError("NVFP4 TC-GEMV requires a global_scale tensor")
-        if split_k > 1 and not use_dsmem:
-            if scratch is None:
-                raise ValueError(
-                    "split_k > 1 without DSMEM requires scratch and flags buffers "
-                    "(or a combined workspace)"
-                )
-            scratch_u8 = scratch.view(-1).view(torch.uint8)
-            if flags is None:
-                if scratch_u8.numel() < required_workspace:
+        with cuda_device_scope(
+            target_device,
+            source,
+            values,
+            scale_bytes,
+            global_scale,
+            output,
+            scratch,
+            flags,
+        ):
+            cu_stream = cuda_stream_from_int_or_current(stream)
+            if split_k > 1 and not use_dsmem:
+                if scratch is None:
                     raise ValueError(
                         "split_k > 1 without DSMEM requires scratch and flags buffers "
-                        f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        "(or a combined workspace)"
                     )
-                flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
-                    torch.uint32
+                scratch_u8 = scratch.view(-1).view(torch.uint8)
+                if flags is None:
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+                else:
+                    if scratch_u8.numel() < partials_bytes:
+                        raise ValueError(
+                            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+                            f"got {scratch_u8.numel()}"
+                        )
+                    if (
+                        flags.dtype != torch.uint32
+                        or not flags.is_contiguous()
+                        or flags.numel() * 4 < flags_bytes
+                    ):
+                        raise ValueError(
+                            f"NVFP4 TC-GEMV persistent flags must be contiguous uint32 with >= {flags_bytes} bytes"
+                        )
+            gs_ptr = (
+                make_ptr(
+                    Float32,
+                    global_scale.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
                 )
-                zero_u32_async(flags, cu_stream)
-            else:
-                if scratch_u8.numel() < partials_bytes:
-                    raise ValueError(
-                        f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
-                        f"got {scratch_u8.numel()}"
-                    )
-                if (
-                    flags.dtype != torch.uint32
-                    or not flags.is_contiguous()
-                    or flags.numel() * 4 < flags_bytes
-                ):
-                    raise ValueError(
-                        f"NVFP4 TC-GEMV persistent flags must be contiguous uint32 with >= {flags_bytes} bytes"
-                    )
-        gs_ptr = (
-            make_ptr(
-                Float32,
-                global_scale.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
+                if global_scale is not None
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-            if global_scale is not None
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-            )
-            if (scratch is not None and not use_dsmem)
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if (flags is not None and not use_dsmem)
-            else make_ptr(
-                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        run_compiled(
-            raw,
-            (
+            sc_ptr = (
                 make_ptr(
-                    BFloat16,
-                    source.data_ptr(),
+                    Float32,
+                    scratch.data_ptr(),
                     cute.AddressSpace.gmem,
                     assumed_align=16,
-                ),
+                )
+                if (scratch is not None and not use_dsmem)
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            fl_ptr = (
                 make_ptr(
-                    Uint8, values.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if (flags is not None and not use_dsmem)
+                else make_ptr(
+                    Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            run_compiled(
+                raw,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        scale_bytes.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    gs_ptr,
+                    make_ptr(
+                        BFloat16,
+                        output.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    Int32(source.shape[0]),
+                    Int64(source.stride(0)),
+                    cu_stream,
                 ),
-                make_ptr(
-                    Uint8,
-                    scale_bytes.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                gs_ptr,
-                make_ptr(
-                    BFloat16,
-                    output.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                sc_ptr,
-                fl_ptr,
-                Int32(source.shape[0]),
-                Int64(source.stride(0)),
-                cu_stream,
-            ),
-        )
+            )
 
     run.use_dsmem = use_dsmem
     run.recipe = recipe
@@ -3707,6 +3739,7 @@ def compile_nvfp4_tc_gemv(
     use_dsmem: bool | None = None,
     recipe: str = "nvfp4",
 ):
+    ordinal = validate_cuda_ordinal(ordinal, label="NVFP4 TC-GEMV")
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL")
         if use_pdl is None

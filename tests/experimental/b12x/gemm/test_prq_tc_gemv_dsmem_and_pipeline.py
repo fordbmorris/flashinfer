@@ -716,8 +716,26 @@ def test_launcher_runtime_dsmem_vs_gmem_and_min_compute_sms(
     auto_splits,
 ) -> None:
     """DSMEM skips flag zeroing and records/enforces min_compute_sms; GMEM keeps scratch+flag contract."""
+    from contextlib import nullcontext
+
+    class _Cuda0MockTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, base)
+
+        @property
+        def device(self) -> torch.device:
+            return torch.device("cuda", 0)
+
+        def __getitem__(self, item):
+            return _Cuda0MockTensor(super().__getitem__(item))
+
+        def view(self, *args, **kwargs):
+            return _Cuda0MockTensor(super().view(*args, **kwargs))
+
     _configure_fake_sm_env(monkeypatch, sm_version=121, physical_sms=48)
     _install_fake_compile(monkeypatch, mod)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
     monkeypatch.setattr(mod, "validate_launcher_dsmem_cluster", lambda *a, **kw: True)
     monkeypatch.setattr(mod, "cuda_stream_from_int_or_current", lambda stream: stream)
 
@@ -734,11 +752,13 @@ def test_launcher_runtime_dsmem_vs_gmem_and_min_compute_sms(
     compile_fn.cache_clear()
     try:
         n, k, split_k = 384, 2048, 4
-        source = torch.zeros((4, k), dtype=torch.bfloat16)
-        values = torch.zeros((n * k // 4,), dtype=torch.uint8)
-        scales = torch.zeros((n * k // 128,), dtype=torch.uint8)
-        output = torch.zeros((4, n), dtype=torch.bfloat16)
-        workspace = torch.zeros((ws_fn(8, n, 16, split_k),), dtype=torch.uint8)
+        source = _Cuda0MockTensor(torch.zeros((4, k), dtype=torch.bfloat16))
+        values = _Cuda0MockTensor(torch.zeros((n * k // 4,), dtype=torch.uint8))
+        scales = _Cuda0MockTensor(torch.zeros((n * k // 128,), dtype=torch.uint8))
+        output = _Cuda0MockTensor(torch.zeros((4, n), dtype=torch.bfloat16))
+        workspace = _Cuda0MockTensor(
+            torch.zeros((ws_fn(8, n, 16, split_k),), dtype=torch.uint8)
+        )
 
         dsmem_run = compile_fn(0, n, k, 8, 16, split_k, 4, use_dsmem=True)
         gmem_run = compile_fn(0, n, k, 8, 16, split_k, 4, use_dsmem=False)
@@ -776,7 +796,7 @@ def test_launcher_runtime_dsmem_vs_gmem_and_min_compute_sms(
                 values,
                 scales,
                 output,
-                torch.zeros((64,), dtype=torch.uint8),
+                _Cuda0MockTensor(torch.zeros((64,), dtype=torch.uint8)),
                 None,
                 0,
             )
@@ -787,7 +807,7 @@ def test_launcher_runtime_dsmem_vs_gmem_and_min_compute_sms(
         assert len(launch_calls) == 4
 
         # 5. Zero-row source is an early no-op for both DSMEM and GMEM launchers.
-        empty_source = torch.zeros((0, k), dtype=torch.bfloat16)
+        empty_source = _Cuda0MockTensor(torch.zeros((0, k), dtype=torch.bfloat16))
         dsmem_run(empty_source, values, scales, output[:0], None, None, 0)
         gmem_run(empty_source, values, scales, output[:0], None, None, 0)
         assert len(launch_calls) == 4

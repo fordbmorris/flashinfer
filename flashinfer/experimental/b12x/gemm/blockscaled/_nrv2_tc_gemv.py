@@ -57,10 +57,16 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     require_min_compute_sms,
     zero_u32_async,
+)
+from ._device_scope import (
+    cuda_device_scope,
+    validate_cuda_ordinal,
+    validate_operand_devices,
 )
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
@@ -1322,7 +1328,7 @@ def _compile_nrv2_tc_gemv_cached(
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw_a32 = b12x_compile(
             kernel_a32,
             *fake,
@@ -1372,6 +1378,7 @@ def _compile_nrv2_tc_gemv_cached(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
     partials_bytes = nrv2_tc_gemv_partials_bytes(max_m_tiles * 8, n, tile_n, split_k)
     flags_bytes = nrv2_tc_gemv_flags_bytes(n, tile_n, split_k)
     required_workspace = nrv2_tc_gemv_workspace_bytes(
@@ -1381,99 +1388,130 @@ def _compile_nrv2_tc_gemv_cached(
     def run(
         source, values, scale_bytes, output, scratch, flags, stream, global_scale=None
     ):
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scale_bytes", scale_bytes),
+            ("output", output),
+            ("scratch", scratch),
+            ("flags", flags),
+            ("global_scale", global_scale),
+            label="NRV2 TC-GEMV",
+        )
         if source.shape[0] == 0:
             return
-        cu_stream = cuda_stream_from_int_or_current(stream)
         if has_gs and global_scale is None:
             raise ValueError("NRV2 TC-GEMV requires a global_scale tensor")
-        if use_dsmem:
-            require_min_compute_sms(
-                split_k,
-                device=ordinal,
-                stream=cu_stream,
-                owner="NRV2 TC-GEMV DSMEM cluster",
-            )
-        elif split_k > 1:
-            if scratch is None:
-                raise ValueError(
-                    "split_k > 1 without DSMEM requires scratch and flags buffers "
-                    "(or a combined workspace)"
+        with cuda_device_scope(
+            target_device,
+            source,
+            values,
+            scale_bytes,
+            output,
+            scratch,
+            flags,
+            global_scale,
+        ):
+            cu_stream = cuda_stream_from_int_or_current(stream)
+            if use_dsmem:
+                require_min_compute_sms(
+                    split_k,
+                    device=ordinal,
+                    stream=cu_stream,
+                    owner="NRV2 TC-GEMV DSMEM cluster",
                 )
-            if flags is None:
-                scratch_u8 = scratch.view(-1).view(torch.uint8)
-                if scratch_u8.numel() < required_workspace:
+            elif split_k > 1:
+                if scratch is None:
                     raise ValueError(
                         "split_k > 1 without DSMEM requires scratch and flags buffers "
-                        f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        "(or a combined workspace)"
                     )
-                flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
-                    torch.uint32
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
                 )
-                zero_u32_async(flags, cu_stream)
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                if (scratch is not None and not use_dsmem)
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-            if (scratch is not None and not use_dsmem)
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if (flags is not None and not use_dsmem)
-            else make_ptr(
-                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        gs_ptr = (
-            make_ptr(
-                Float32,
-                global_scale.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            )
-            if global_scale is not None
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        x_stride = int(source.stride(0))
-        target = (
-            raw_a32 if (source.data_ptr() % 32 == 0 and x_stride % 16 == 0) else raw_a16
-        )
-        run_compiled(
-            target,
-            (
+            fl_ptr = (
                 make_ptr(
-                    BFloat16,
-                    source.data_ptr(),
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if (flags is not None and not use_dsmem)
+                else make_ptr(
+                    Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            gs_ptr = (
+                make_ptr(
+                    Float32,
+                    global_scale.data_ptr(),
                     cute.AddressSpace.gmem,
-                    assumed_align=16,
+                    assumed_align=4,
+                )
+                if global_scale is not None
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            x_stride = int(source.stride(0))
+            target = (
+                raw_a32
+                if (source.data_ptr() % 32 == 0 and x_stride % 16 == 0)
+                else raw_a16
+            )
+            run_compiled(
+                target,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        scale_bytes.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        output.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    gs_ptr,
+                    Int32(source.shape[0]),
+                    Int64(x_stride),
+                    cu_stream,
                 ),
-                make_ptr(
-                    Uint8, values.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint8,
-                    scale_bytes.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    BFloat16,
-                    output.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                sc_ptr,
-                fl_ptr,
-                gs_ptr,
-                Int32(source.shape[0]),
-                Int64(x_stride),
-                cu_stream,
-            ),
-        )
+            )
 
     run.use_dsmem = use_dsmem
     run.dynamic_smem_bytes = kernel_a32.dynamic_smem_bytes
@@ -1605,6 +1643,7 @@ def compile_nrv2_tc_gemv(
     use_dsmem: bool | None = False,
 ):
     """Compile NRV2 TC-GEMV; defaults to GMEM split-K unless ``use_dsmem=True`` is requested."""
+    ordinal = validate_cuda_ordinal(ordinal, label="NRV2 TC-GEMV")
     resolved_dsmem = bool(use_dsmem)
     if resolved_dsmem and not sm120_dsmem_cluster_feasible(ordinal, num_splits=split_k):
         raise ValueError(

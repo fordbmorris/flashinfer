@@ -38,6 +38,7 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     zero_u32_async,
@@ -52,6 +53,12 @@ from b12x._lib.utils.dsmem import (
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
+
+from ._device_scope import (
+    cuda_device_scope,
+    validate_cuda_ordinal,
+    validate_operand_devices,
+)
 
 MXFP8_TC_GEMV_MAX_ROWS = 64
 _LANES = 32
@@ -1801,7 +1808,7 @@ def _compile_mxfp8_tc_gemv_cached(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             kernel,
             *fake,
@@ -1813,6 +1820,7 @@ def _compile_mxfp8_tc_gemv_cached(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
@@ -1824,10 +1832,16 @@ def _compile_mxfp8_tc_gemv_cached(
     require_out_align16 = kernel.n % 8 == 0 and max_m_tiles == 1
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
-        if flags is not None and flags.device != source.device:
-            raise ValueError(
-                f"split_k > 1 flags must reside on {source.device}, got {flags.device}"
-            )
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scale_bytes", scale_bytes),
+            ("output", output),
+            ("scratch", scratch),
+            ("flags", flags),
+            label="MXFP8 TC-GEMV",
+        )
         if require_w_align32 and int(values.data_ptr()) % 32 != 0:
             raise ValueError(
                 "MXFP8 TC-GEMV paired 256-bit weight loads require 32-byte-aligned weight storage"
@@ -1838,89 +1852,97 @@ def _compile_mxfp8_tc_gemv_cached(
             )
         if source.shape[0] == 0:
             return
-        cu_stream = cuda_stream_from_int_or_current(stream)
-        if split_k > 1 and not use_dsmem:
-            if scratch is None:
-                raise ValueError(
-                    "split_k > 1 without DSMEM requires scratch and flags buffers "
-                    "(or a combined workspace)"
-                )
-            if flags is None:
-                scratch_u8 = scratch.view(-1).view(torch.uint8)
-                if scratch_u8.numel() < required_workspace:
+        with cuda_device_scope(
+            target_device, source, values, scale_bytes, output, scratch, flags
+        ):
+            cu_stream = cuda_stream_from_int_or_current(stream)
+            if split_k > 1 and not use_dsmem:
+                if scratch is None:
                     raise ValueError(
                         "split_k > 1 without DSMEM requires scratch and flags buffers "
-                        f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        "(or a combined workspace)"
                     )
-                flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
-                    torch.uint32
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+                else:
+                    if scratch.numel() * scratch.element_size() < partials_bytes:
+                        raise ValueError(
+                            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+                            f"got {scratch.numel() * scratch.element_size()}"
+                        )
+                    if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                        raise ValueError(
+                            "split_k > 1 flags must be a contiguous uint32 tensor"
+                        )
+                    if flags.numel() * flags.element_size() < flags_bytes:
+                        raise ValueError(
+                            f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+                            f"got {flags.numel() * flags.element_size()}"
+                        )
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
                 )
-                zero_u32_async(flags, cu_stream)
-            else:
-                if scratch.numel() * scratch.element_size() < partials_bytes:
-                    raise ValueError(
-                        f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
-                        f"got {scratch.numel() * scratch.element_size()}"
-                    )
-                if flags.dtype != torch.uint32 or not flags.is_contiguous():
-                    raise ValueError(
-                        "split_k > 1 flags must be a contiguous uint32 tensor"
-                    )
-                if flags.numel() * flags.element_size() < flags_bytes:
-                    raise ValueError(
-                        f"split_k > 1 requires at least {flags_bytes} flag bytes, "
-                        f"got {flags.numel() * flags.element_size()}"
-                    )
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                if scratch is not None
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-            if scratch is not None
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
-            else make_ptr(
-                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            run_compiled(
+                raw,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=w_align,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        scale_bytes.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        output.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    Int32(source.shape[0]),
+                    Int64(source.stride(0)),
+                    cu_stream,
+                ),
             )
-        )
-        run_compiled(
-            raw,
-            (
-                make_ptr(
-                    BFloat16,
-                    source.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Uint8,
-                    values.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=w_align,
-                ),
-                make_ptr(
-                    Uint8,
-                    scale_bytes.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    BFloat16,
-                    output.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                sc_ptr,
-                fl_ptr,
-                Int32(source.shape[0]),
-                Int64(source.stride(0)),
-                cu_stream,
-            ),
-        )
 
     run.use_dsmem = use_dsmem
     run.dynamic_smem_bytes = kernel.dynamic_smem_bytes
@@ -1975,6 +1997,7 @@ def compile_mxfp8_tc_gemv(
     use_dsmem: bool | None = None,
 ):
     """Compile MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
+    ordinal = validate_cuda_ordinal(ordinal, label="MXFP8 TC-GEMV")
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None
@@ -2132,7 +2155,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             kernel.launch_rope,
             *fake,
@@ -2144,6 +2167,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
@@ -2155,10 +2179,17 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     require_out_align16 = kernel.n % 8 == 0 and max_m_tiles == 1
 
     def run(source, values, scale_bytes, output, cos_sin, scratch, flags, stream):
-        if flags is not None and flags.device != source.device:
-            raise ValueError(
-                f"split_k > 1 flags must reside on {source.device}, got {flags.device}"
-            )
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scale_bytes", scale_bytes),
+            ("output", output),
+            ("cos_sin", cos_sin),
+            ("scratch", scratch),
+            ("flags", flags),
+            label="MXFP8 TC-GEMV RoPE",
+        )
         if require_w_align32 and int(values.data_ptr()) % 32 != 0:
             raise ValueError(
                 "MXFP8 TC-GEMV paired 256-bit weight loads require 32-byte-aligned weight storage"
@@ -2169,95 +2200,103 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             )
         if source.shape[0] == 0:
             return
-        cu_stream = cuda_stream_from_int_or_current(stream)
-        if split_k > 1 and not use_dsmem:
-            if scratch is None:
-                raise ValueError(
-                    "split_k > 1 without DSMEM requires scratch and flags buffers "
-                    "(or a combined workspace)"
-                )
-            if flags is None:
-                scratch_u8 = scratch.view(-1).view(torch.uint8)
-                if scratch_u8.numel() < required_workspace:
+        with cuda_device_scope(
+            target_device, source, values, scale_bytes, output, cos_sin, scratch, flags
+        ):
+            cu_stream = cuda_stream_from_int_or_current(stream)
+            if split_k > 1 and not use_dsmem:
+                if scratch is None:
                     raise ValueError(
                         "split_k > 1 without DSMEM requires scratch and flags buffers "
-                        f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        "(or a combined workspace)"
                     )
-                flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
-                    torch.uint32
-                )
-                zero_u32_async(flags, cu_stream)
-            else:
-                if scratch.numel() * scratch.element_size() < partials_bytes:
-                    raise ValueError(
-                        f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
-                        f"got {scratch.numel() * scratch.element_size()}"
-                    )
-                if flags.dtype != torch.uint32 or not flags.is_contiguous():
-                    raise ValueError(
-                        "split_k > 1 flags must be a contiguous uint32 tensor"
-                    )
-                if flags.numel() * flags.element_size() < flags_bytes:
-                    raise ValueError(
-                        f"split_k > 1 requires at least {flags_bytes} flag bytes, "
-                        f"got {flags.numel() * flags.element_size()}"
-                    )
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-            )
-            if scratch is not None
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
-            else make_ptr(
-                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        run_compiled(
-            raw,
-            (
-                make_ptr(
-                    BFloat16,
-                    source.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Uint8,
-                    values.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=w_align,
-                ),
-                make_ptr(
-                    Uint8,
-                    scale_bytes.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    BFloat16,
-                    output.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+                else:
+                    if scratch.numel() * scratch.element_size() < partials_bytes:
+                        raise ValueError(
+                            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+                            f"got {scratch.numel() * scratch.element_size()}"
+                        )
+                    if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                        raise ValueError(
+                            "split_k > 1 flags must be a contiguous uint32 tensor"
+                        )
+                    if flags.numel() * flags.element_size() < flags_bytes:
+                        raise ValueError(
+                            f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+                            f"got {flags.numel() * flags.element_size()}"
+                        )
+            sc_ptr = (
                 make_ptr(
                     Float32,
-                    cos_sin.data_ptr(),
+                    scratch.data_ptr(),
                     cute.AddressSpace.gmem,
                     assumed_align=16,
+                )
+                if scratch is not None
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            run_compiled(
+                raw,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=w_align,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        scale_bytes.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        output.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Float32,
+                        cos_sin.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    Int32(source.shape[0]),
+                    Int64(source.stride(0)),
+                    cu_stream,
                 ),
-                sc_ptr,
-                fl_ptr,
-                Int32(source.shape[0]),
-                Int64(source.stride(0)),
-                cu_stream,
-            ),
-        )
+            )
 
     run.use_dsmem = use_dsmem
     run.dynamic_smem_bytes = kernel.dynamic_smem_bytes
@@ -2281,6 +2320,7 @@ def compile_mxfp8_tc_gemv_rope(
     use_dsmem: bool | None = None,
 ):
     """Compile fused-RoPE MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
+    ordinal = validate_cuda_ordinal(ordinal, label="MXFP8 TC-GEMV RoPE")
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None

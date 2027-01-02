@@ -37,11 +37,18 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     zero_u32_async,
 )
 from b12x._lib.utils.pointers import make_ptr
+
+from ._device_scope import (
+    cuda_device_scope,
+    validate_cuda_ordinal,
+    validate_operand_devices,
+)
 
 Q8_0_TC_GEMV_MAX_ROWS = 32
 _LANES = 32
@@ -613,7 +620,7 @@ class Q8_0MultiRowTCGemvKernel:
 
 
 @program_cache
-def compile_q8_0_tc_gemv(
+def _compile_q8_0_tc_gemv_cached(
     ordinal: int,
     n: int,
     in_features: int,
@@ -635,7 +642,7 @@ def compile_q8_0_tc_gemv(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             kernel,
             *fake,
@@ -647,75 +654,115 @@ def compile_q8_0_tc_gemv(
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
     partials_bytes = q8_0_tc_gemv_partials_bytes(max_m_tiles * 8, n, split_k)
     flags_bytes = q8_0_tc_gemv_flags_bytes(n, split_k)
     required_workspace = q8_0_tc_gemv_workspace_bytes(max_m_tiles * 8, n, split_k)
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
-        cu_stream = cuda_stream_from_int_or_current(stream)
-        if split_k > 1:
-            if scratch is None:
-                raise ValueError(
-                    "split_k > 1 requires scratch and flags buffers "
-                    "(or a combined workspace)"
-                )
-            if flags is None:
-                scratch_u8 = scratch.view(-1).view(torch.uint8)
-                if scratch_u8.numel() < required_workspace:
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("scale_bytes", scale_bytes),
+            ("output", output),
+            ("scratch", scratch),
+            ("flags", flags),
+            label="Q8_0 TC-GEMV",
+        )
+        with cuda_device_scope(
+            target_device, source, values, scale_bytes, output, scratch, flags
+        ):
+            cu_stream = cuda_stream_from_int_or_current(stream)
+            if split_k > 1:
+                if scratch is None:
                     raise ValueError(
                         "split_k > 1 requires scratch and flags buffers "
-                        f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        "(or a combined workspace)"
                     )
-                flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
-                    torch.uint32
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
                 )
-                zero_u32_async(flags, cu_stream)
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                if scratch is not None
+                else make_ptr(
+                    Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-            if scratch is not None
-            else make_ptr(
-                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
-            else make_ptr(
-                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            run_compiled(
+                raw,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        scale_bytes.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        output.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    Int32(source.shape[0]),
+                    Int64(source.stride(0)),
+                    cu_stream,
+                ),
             )
-        )
-        run_compiled(
-            raw,
-            (
-                make_ptr(
-                    BFloat16,
-                    source.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Uint8, values.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint8,
-                    scale_bytes.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    BFloat16,
-                    output.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                sc_ptr,
-                fl_ptr,
-                Int32(source.shape[0]),
-                Int64(source.stride(0)),
-                cu_stream,
-            ),
-        )
 
     return attach_programs(run, raw)
+
+
+def compile_q8_0_tc_gemv(
+    ordinal: int,
+    n: int,
+    in_features: int,
+    max_rows: int,
+    split_k: int,
+    warps: int,
+):
+    ordinal = validate_cuda_ordinal(ordinal, label="Q8_0 TC-GEMV")
+    return _compile_q8_0_tc_gemv_cached(
+        ordinal, n, in_features, max_rows, split_k, warps
+    )
+
+
+compile_q8_0_tc_gemv.cache_clear = _compile_q8_0_tc_gemv_cached.cache_clear
+compile_q8_0_tc_gemv.cache_info = _compile_q8_0_tc_gemv_cached.cache_info

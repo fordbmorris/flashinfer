@@ -16,9 +16,19 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.intrinsics.trellis import iq2_xxs_descriptor_pair, q8_0_pair_to_bf16x2
 from b12x._lib.program_cache import program_cache
 from b12x._lib.quant.block_codec import NRV2_DENSE_CODECS, prq_group_size
-from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    cuda_stream_from_int_or_current,
+    current_cuda_stream,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.bf16_gemv._kernel import _dot_bf16x8, _fadd, _flat
+
+from ._device_scope import (
+    cuda_device_scope,
+    validate_cuda_ordinal,
+    validate_operand_devices,
+)
 
 
 @dsl_user_op
@@ -333,13 +343,13 @@ class IQ2XSGemv:
 
 
 @program_cache
-def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
+def _compile_gemv_cached(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
     has_gs = bool(has_global_scale)
     types = (BFloat16, Uint16, Uint8, Uint16, BFloat16)
     fake = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16) for dtype in types
     ) + (make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),)
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             IQ2XSGemv(n, k, tile_m, codec, has_global_scale=has_gs),
             *fake,
@@ -350,7 +360,19 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
             ),
         )
 
+    target_device = torch.device("cuda", ordinal)
+
     def run(source, values, lut, metadata, output, alpha, stream):
+        validate_operand_devices(
+            target_device,
+            ("source", source),
+            ("values", values),
+            ("lut", lut),
+            ("metadata", metadata),
+            ("output", output),
+            ("alpha", alpha),
+            label="IQ2XS SIMT GEMV",
+        )
         if has_gs and alpha is None:
             raise ValueError("IQ2XS SIMT GEMV requires a global_scale tensor")
         tensors = (source, values, metadata, lut, output)
@@ -365,14 +387,28 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
                 Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
         )
-        run_compiled(
-            raw,
-            (
-                *pointers,
-                alpha_ptr,
-                Int32(source.shape[0]),
-                cuda_stream_from_int_or_current(stream),
-            ),
-        )
+        with cuda_device_scope(
+            target_device, source, values, lut, metadata, output, alpha
+        ):
+            run_compiled(
+                raw,
+                (
+                    *pointers,
+                    alpha_ptr,
+                    Int32(source.shape[0]),
+                    cuda_stream_from_int_or_current(stream),
+                ),
+            )
 
     return attach_programs(run, raw)
+
+
+def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
+    ordinal = validate_cuda_ordinal(ordinal, label="IQ2XS SIMT GEMV")
+    return _compile_gemv_cached(
+        ordinal, n, k, tile_m, codec=codec, has_global_scale=has_global_scale
+    )
+
+
+compile_gemv.cache_clear = _compile_gemv_cached.cache_clear
+compile_gemv.cache_info = _compile_gemv_cached.cache_info
