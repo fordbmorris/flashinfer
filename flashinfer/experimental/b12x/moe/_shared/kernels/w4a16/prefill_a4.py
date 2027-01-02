@@ -984,7 +984,7 @@ class A4PackedPrefillGemm:
         while k_tile < Int32(self.k_tiles):
             cute.arch.cp_async_wait_group(self.stages - 2)
             cute.arch.sync_threads()
-            if cutlass.const_expr(self.csf_inline_scales):
+            if cutlass.const_expr(self.csf_inline_scales and self.phase != "fc1"):
                 self._csf_expand(scales_u8, rd_base, tid, k_tile, n_tile)
             nxt = k_tile + Int32(self.stages - 1)
             if nxt < Int32(self.k_tiles):
@@ -1007,6 +1007,8 @@ class A4PackedPrefillGemm:
                     csf_rg_local,
                 )
             cute.arch.cp_async_commit_group()
+            if cutlass.const_expr(self.csf_inline_scales and self.phase == "fc1"):
+                self._csf_expand(scales_u8, rd_base, tid, k_tile, n_tile)
             if warp_live > Int32(0):
                 self._compute_stage(
                     rd_base, b_frag, s_frag, a_frag, sfa_frag, warp_live, acc
@@ -1632,6 +1634,8 @@ def _compile_a4_kernels(
     csf_inline_scales: bool = False,
     num_experts: int = 0,
     min_blocks_per_mp: int = 1,
+    fc1_stages: int = DEFAULT_STAGES,
+    fc2_stages: int = DEFAULT_STAGES,
     fused_topk_sum: bool = False,
 ):
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
@@ -1642,7 +1646,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        7,
+        8,
         int(terms),
         warps,
         swiglu_limit,
@@ -1671,7 +1675,12 @@ def _compile_a4_kernels(
     gemms = []
     for phase in ("fc1", "fc2"):
         phase_fused = bool(fused_topk_sum) and phase == "fc2"
-        phase_key = (*key, phase_fused) if phase == "fc2" else key
+        phase_stages = int(fc1_stages) if phase == "fc1" else int(fc2_stages)
+        phase_key = (
+            (*key, phase_stages, phase_fused)
+            if phase == "fc2"
+            else (*key, phase_stages)
+        )
         gemms.append(
             b12x_compile(
                 A4PackedPrefillGemm(
@@ -1679,6 +1688,7 @@ def _compile_a4_kernels(
                     hidden_size=hidden_size,
                     intermediate_size=intermediate_size,
                     top_k=topk,
+                    stages=phase_stages,
                     fast_math=fast_math,
                     terms=terms,
                     warps=warps,
@@ -1712,7 +1722,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, phase_key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, phase_key
                 ),
             )
         )
@@ -1793,6 +1803,29 @@ def compile_w4a16_a4_prefill(
         if resolved_min_blocks < 1:
             raise ValueError("min_blocks_per_mp must be >= 1")
 
+    resolved_fc1_stages = DEFAULT_STAGES
+    resolved_fc2_stages = DEFAULT_STAGES
+    if (
+        resolved_min_blocks == 1
+        and resolved_block_m == 128
+        and int(terms) == 1
+        and int(warps) == 8
+        and bool(csf_inline_scales)
+    ):
+        fc1_s5_bytes = a4_prefill_shared_bytes(
+            "fc1",
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            block_m=resolved_block_m,
+            terms=terms,
+            stages=5,
+            csf_inline_scales=csf_inline_scales,
+            fused_topk_sum=False,
+        )
+        s5_aligned = ((int(fc1_s5_bytes) + 1023) // 1024) * 1024 + 1024
+        if s5_aligned <= int(max_shared_mem):
+            resolved_fc1_stages = 5
+
     quant, fc1, fc2 = _compile_a4_kernels(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -1806,6 +1839,8 @@ def compile_w4a16_a4_prefill(
         csf_inline_scales=csf_inline_scales,
         num_experts=num_experts,
         min_blocks_per_mp=resolved_min_blocks,
+        fc1_stages=resolved_fc1_stages,
+        fc2_stages=resolved_fc2_stages,
         fused_topk_sum=fused_topk_sum,
     )
     topk_sum = (
